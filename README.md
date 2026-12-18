@@ -21,6 +21,18 @@ irm https://raw.githubusercontent.com/ahsanjust/cp/main/workspace-setup/windows/
 
 ---
 
+## 🔧 VS Code C++ Not Running? (One-Command Fix)
+
+Got `launch: program '...' does not exist`, or Run/Debug not working even though `g++` is installed? Run this inside the folder where your `.cpp` files live:
+
+```powershell
+irm https://raw.githubusercontent.com/ahsanjust/cp/main/workspace-setup/windows/fix-vscode.ps1 | iex
+```
+
+It checks every possible cause in order - finds or installs `g++` + `gdb` (WinLibs -> MSYS2 -> direct download), fixes `PATH`, finds or installs VS Code, adds the C/C++, Code Runner and CPH extensions, backs up and rewrites `.vscode/` with absolute compiler paths, then compiles and runs a real `hello.cpp` to prove it works. Close VS Code completely and reopen it afterwards.
+
+---
+
 ## 🔄 Workspace Reset (Reset All)
 
 Wipes IDE caches/settings to fresh factory defaults and ensures the latest versions:
