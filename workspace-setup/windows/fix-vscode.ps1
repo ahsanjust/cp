@@ -12,8 +12,10 @@
 #      works even in folders with spaces and before PATH refreshes
 #   7) Smoke test: compiles and runs a real hello.cpp
 #
-# Run in PowerShell (Run as Administrator recommended), inside the folder
-# where your .cpp files live:
+# Run in PowerShell (Run as Administrator recommended). It can be run from
+# ANY folder - the script locates your project folder itself (current folder
+# with .cpp files -> VS Code's most recently opened folder -> search of
+# Desktop / Documents / Downloads / drive roots).
 #   irm https://raw.githubusercontent.com/ahsanjust/cp/main/workspace-setup/windows/fix-vscode.ps1 | iex
 #
 # After it finishes: close VS Code COMPLETELY and reopen it.
@@ -105,6 +107,66 @@ function Get-VsCode {
                      "$env:ProgramFiles\Microsoft VS Code\bin\code.cmd",
                      "${env:ProgramFiles(x86)}\Microsoft VS Code\bin\code.cmd")) {
         if (Test-Path $p) { return $p }
+    }
+    return $null
+}
+
+# The script may be run from anywhere (C:\Users\Name, C:\Windows\System32 if
+# elevated). Work out the folder that actually holds the student's code:
+#   1) the current folder, if it has .cpp files
+#   2) the most recently opened folder in VS Code's storage
+#   3) Desktop / Documents / Downloads / OneDrive / drive roots (shallow scan)
+function Find-ProjectFolder {
+    $cwd = (Get-Location).Path
+    if (Get-ChildItem -Path $cwd -Filter "*.cpp" -File -ErrorAction SilentlyContinue |
+            Select-Object -First 1) {
+        return $cwd
+    }
+
+    # VS Code keeps recent workspaces in storage.json
+    foreach ($storage in @(
+        "$env:APPDATA\Code\User\globalStorage\storage.json",
+        "$env:APPDATA\Code\storage.json")) {
+        if (Test-Path $storage) {
+            try {
+                $j = Get-Content $storage -Raw -ErrorAction Stop | ConvertFrom-Json
+                $uris = @()
+                if ($j.windowsState.openedWindows) {
+                    $uris = $j.windowsState.openedWindows |
+                            ForEach-Object { $_.folder } | Where-Object { $_ }
+                }
+                foreach ($u in $uris) {
+                    $f = $u
+                    if ($f -like "file:///*") { $f = $f.Substring(8) }
+                    $f = [Uri]::UnescapeDataString($f).Replace("/", "\").TrimEnd("\")
+                    if ($f -match '^[A-Za-z]:\\' -and (Test-Path $f)) {
+                        $hit = Get-ChildItem -Path $f -Filter "*.cpp" -File `
+                                -ErrorAction SilentlyContinue | Select-Object -First 1
+                        if ($hit) { return $f }
+                    }
+                }
+            } catch { }
+        }
+    }
+
+    # shallow scan of the usual student folders
+    $roots = @("$env:USERPROFILE\Desktop", "$env:USERPROFILE\Documents",
+               "$env:USERPROFILE\Downloads", "$env:USERPROFILE\OneDrive\Desktop",
+               "$env:USERPROFILE\OneDrive\Documents")
+    foreach ($r in $roots) {
+        if (-not $r -or -not (Test-Path $r)) { continue }
+        $hit = Get-ChildItem -Path $r -Filter "*.cpp" -File -Recurse -Depth 3 `
+                -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($hit) { return $hit.DirectoryName }
+    }
+
+    foreach ($d in @("C:\", "D:\", "E:\")) {
+        if (-not (Test-Path $d)) { continue }
+        $hit = Get-ChildItem -Path $d -Filter "*.cpp" -File -Recurse -Depth 3 `
+                -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -notmatch "\\Windows\\|\\Program Files" } |
+                Select-Object -First 1
+        if ($hit) { return $hit.DirectoryName }
     }
     return $null
 }
@@ -267,14 +329,17 @@ function Write-VsCodeConfigs ($Folder, $gpp, $gdb) {
 
 # ============================================================ main
 
-# `irm | iex` runs from the home folder, not the project. Prefer the folder
-# that actually holds .cpp files.
-$here = (Get-Location).Path
-try {
-    $cpp = Get-ChildItem -Path $here -Filter "*.cpp" -File -ErrorAction SilentlyContinue |
-            Select-Object -First 1
-    if (-not $cpp) { Write-Warn "no .cpp file in $here - configs will still be written here" }
-} catch { }
+# The script can be started from anywhere (irm | iex runs in the current
+# shell folder). Find the folder that actually holds the student's .cpp files.
+Write-Step "0/7  Locating your project folder"
+$here = Find-ProjectFolder
+if (-not $here) {
+    $here = (Get-Location).Path
+    Write-Warn "no folder with .cpp files found - using the current folder"
+    Write-Warn "if your code is elsewhere, cd into it and re-run this script"
+} else {
+    Write-Ok "project folder: $here"
+}
 
 Write-Step "1/7  Looking for a C++ compiler"
 $gpp = Get-Gpp
@@ -333,7 +398,9 @@ $cfg = Write-VsCodeConfigs -Folder $here -gpp $gpp -gdb $gdb
 Write-Ok "written: $cfg"
 
 Write-Step "Smoke test"
-$hello = Join-Path $here "hello.cpp"
+$probe = Join-Path $env:TEMP ("cp_smoke_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+New-Item -ItemType Directory -Force -Path $probe | Out-Null
+$hello = Join-Path $probe "hello.cpp"
 @'
 #include <iostream>
 int main() {
@@ -343,9 +410,9 @@ int main() {
 '@ | Set-Content $hello -Encoding UTF8
 
 if ($gpp) {
-    & $gpp $hello -o (Join-Path $here "hello.exe")
-    if (Test-Path (Join-Path $here "hello.exe")) {
-        & (Join-Path $here "hello.exe")
+    & $gpp $hello -o (Join-Path $probe "hello.exe")
+    if (Test-Path (Join-Path $probe "hello.exe")) {
+        & (Join-Path $probe "hello.exe")
         Write-Ok "compile + run works"
     } else {
         Write-Warn "compile failed - read the g++ output above"
@@ -353,8 +420,9 @@ if ($gpp) {
 } else {
     Write-Warn "skipped: no compiler"
 }
+Remove-Item -Recurse -Force $probe -ErrorAction SilentlyContinue
 
 Write-Host "`nDone." -ForegroundColor Cyan
-Write-Host "Close VS Code COMPLETELY, reopen it, and open this folder:" -ForegroundColor Cyan
+Write-Host "Close VS Code COMPLETELY, reopen it, then open this folder:" -ForegroundColor Cyan
 Write-Host "  $here" -ForegroundColor Cyan
-Write-Host "Then use the Run Code button, or F5 for debugging." -ForegroundColor Cyan
+Write-Host "Use the Run Code button to run, or F5 to debug." -ForegroundColor Cyan
