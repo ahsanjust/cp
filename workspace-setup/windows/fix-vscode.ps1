@@ -6,11 +6,12 @@
 #   2) Finds gdb, or installs it alongside g++
 #   3) Puts the compiler bin folder on PATH (User scope + current session)
 #   4) Finds VS Code, or installs it (winget -> direct download)
-#   5) Installs C/C++, Code Runner and CPH extensions
-#   6) Backs up and rewrites .vscode/{tasks,launch,settings,c_cpp_properties}.json
+#   5) Checks the VS Code version and updates it if it is outdated
+#   6) Installs C/C++, Code Runner and CPH extensions
+#   7) Backs up and rewrites .vscode/{tasks,launch,settings,c_cpp_properties}.json
 #      using absolute compiler/debugger paths + a run_cpp.cmd wrapper, so it
 #      works even in folders with spaces and before PATH refreshes
-#   7) Smoke test: compiles and runs a real hello.cpp
+#   8) Smoke test: compiles and runs a real hello.cpp
 #
 # Run in PowerShell (Run as Administrator recommended). It can be run from
 # ANY folder - the script locates your project folder itself (current folder
@@ -37,6 +38,13 @@ $Msys2Id   = "MSYS2.MSYS2"
 $VsCodeId  = "Microsoft.VisualStudioCode"
 $Msys2Sfx  = "https://github.com/msys2/msys2-installer/releases/download/nightly-x86_64/msys2-base-x86_64-latest.sfx.exe"
 $VsCodeUrl = "https://update.code.visualstudio.com/latest/win32-x64-user/stable"
+
+# TEMP is not guaranteed to be set; fall back until we find a writable place.
+$TempDir = $env:TEMP
+if (-not $TempDir) { $TempDir = $env:TMP }
+if (-not $TempDir) { $TempDir = $env:USERPROFILE }
+if (-not $TempDir) { $TempDir = "." }
+if (-not (Test-Path $TempDir)) { New-Item -ItemType Directory -Force -Path $TempDir | Out-Null }
 
 # winget installs portable packages behind symlinks in ...\WinGet\Links.
 # Those shims break DLL loading for MinGW (ArchiveBinariesDependOnPath), so
@@ -187,7 +195,7 @@ function Install-Gpp {
                 --accept-source-agreements --accept-package-agreements
         }
         if (-not (Test-Path "C:\msys64\usr\bin\bash.exe")) {
-            $sfx = Join-Path $env:TEMP "msys2-base.sfx.exe"
+            $sfx = Join-Path $TempDir "msys2-base.sfx.exe"
             try {
                 Invoke-WebRequest -Uri $Msys2Sfx -OutFile $sfx -UseBasicParsing
                 Start-Process -FilePath $sfx -ArgumentList "-y", "-oC:\" -Wait
@@ -211,12 +219,70 @@ function Install-VsCode {
         $v = Get-VsCode
         if ($v) { return $v }
     }
-    $exe = Join-Path $env:TEMP "VSCodeUserSetup.exe"
+    $exe = Join-Path $TempDir "VSCodeUserSetup.exe"
     try {
         Invoke-WebRequest -Uri $VsCodeUrl -OutFile $exe -UseBasicParsing
         Start-Process -FilePath $exe -ArgumentList "/VERYSILENT", "/MERGETASKS=!runcode" -Wait
     } catch { Write-Warn "VS Code download failed: $($_.Exception.Message)" }
     return Get-VsCode
+}
+
+# Installed VS Code version, e.g. "1.151.0"
+function Get-VsCodeVersion ($codePath) {
+    if (-not $codePath) { return $null }
+    try {
+        $out = & $codePath --version 2>$null | Select-Object -First 1
+        if ($out) { return ($out -replace "[^0-9\.].*$", "").Trim() }
+    } catch { }
+    return $null
+}
+
+# Latest stable version + installer URL straight from Microsoft's update API
+function Get-LatestVsCode {
+    $api = "https://update.code.visualstudio.com/api/update/win32-x64-user/stable/latest"
+    try {
+        $j = Invoke-RestMethod -Uri $api -UseBasicParsing -ErrorAction Stop
+        $ver = $j.productVersion
+        if (-not $ver) { $ver = $j.name }
+        return [pscustomobject]@{ Version = $ver; Url = $j.url }
+    } catch { return $null }
+}
+
+function Update-VsCode ($codePath) {
+    $cur = Get-VsCodeVersion $codePath
+    if (-not $cur) { Write-Warn "could not read installed VS Code version - skipping update check"; return $false }
+
+    $latest = Get-LatestVsCode
+    if (-not $latest) { Write-Warn "could not reach Microsoft update API - skipping update check"; return $false }
+    Write-Ok "installed: $cur  |  latest stable: $($latest.Version)"
+
+    $needUpdate = $false
+    try {
+        if ([version]$latest.Version -gt [version]$cur) { $needUpdate = $true }
+    } catch {
+        if ($latest.Version -ne $cur) { $needUpdate = $true }
+    }
+    if (-not $needUpdate) { Write-Ok "VS Code is already up to date"; return $true }
+
+    Write-Warn "VS Code is outdated ($cur -> $($latest.Version)) - updating"
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+        winget upgrade --id $VsCodeId -e --silent `
+            --accept-source-agreements --accept-package-agreements
+        $now = Get-VsCodeVersion (Get-VsCode)
+        if ($now -and $now -eq $latest.Version) { Write-Ok "updated via winget to $now"; return $true }
+    }
+    # winget cannot upgrade a manually-installed copy - run the installer directly
+    $exe = Join-Path $TempDir "VSCodeUpdate.exe"
+    try {
+        Invoke-WebRequest -Uri $latest.Url -OutFile $exe -UseBasicParsing
+        Start-Process -FilePath $exe -ArgumentList "/VERYSILENT", "/MERGETASKS=!runcode" -Wait
+        $now = Get-VsCodeVersion (Get-VsCode)
+        if ($now) { Write-Ok "updated via installer to $now" }
+        return $true
+    } catch {
+        Write-Warn "VS Code update failed: $($_.Exception.Message)"
+        return $false
+    }
 }
 
 function Write-VsCodeConfigs ($Folder, $gpp, $gdb) {
@@ -331,7 +397,7 @@ function Write-VsCodeConfigs ($Folder, $gpp, $gdb) {
 
 # The script can be started from anywhere (irm | iex runs in the current
 # shell folder). Find the folder that actually holds the student's .cpp files.
-Write-Step "0/7  Locating your project folder"
+Write-Step "0/8  Locating your project folder"
 $here = Find-ProjectFolder
 if (-not $here) {
     $here = (Get-Location).Path
@@ -341,24 +407,24 @@ if (-not $here) {
     Write-Ok "project folder: $here"
 }
 
-Write-Step "1/7  Looking for a C++ compiler"
+Write-Step "1/8  Looking for a C++ compiler"
 $gpp = Get-Gpp
 if ($gpp) {
     Write-Ok "g++ found: $gpp"
 } else {
     Write-Warn "g++ not found - installing"
-    Write-Step "2/7  Installing MinGW-w64 (WinLibs) / MSYS2 fallback"
+    Write-Step "2/8  Installing MinGW-w64 (WinLibs) / MSYS2 fallback"
     $gpp = Install-Gpp
     if ($gpp) { Write-Ok "installed: $gpp" }
     else { Write-Warn "g++ still missing - install MinGW-w64 manually and re-run" }
 }
 
-Write-Step "3/7  Looking for a debugger (gdb)"
+Write-Step "3/8  Looking for a debugger (gdb)"
 $gdb = Get-Gdb $gpp
 if ($gdb) { Write-Ok "gdb found: $gdb" }
 else { Write-Warn "gdb not found - compiling/running still works, F5 debugging will not" }
 
-Write-Step "4/7  Configuring PATH"
+Write-Step "4/8  Configuring PATH"
 if ($gpp) {
     $bin = Split-Path $gpp
     try {
@@ -373,7 +439,7 @@ if ($gpp) {
     Write-Ok "session PATH updated"
 }
 
-Write-Step "5/7  Looking for VS Code"
+Write-Step "5/8  Looking for VS Code"
 $code = Get-VsCode
 if (-not $code) {
     Write-Warn "VS Code not found - installing"
@@ -382,7 +448,10 @@ if (-not $code) {
 if ($code) { Write-Ok "VS Code: $code" }
 else { Write-Warn "VS Code install failed - download from code.visualstudio.com" }
 
-Write-Step "6/7  Installing extensions (C/C++, Code Runner, CPH)"
+Write-Step "6/8  Checking VS Code version (update if outdated)"
+if ($code) { $null = Update-VsCode $code }
+
+Write-Step "7/8  Installing extensions (C/C++, Code Runner, CPH)"
 if ($code) {
     $exts = @("ms-vscode.cpptools",
               "formulahendry.code-runner",
@@ -393,12 +462,12 @@ if ($code) {
     }
 }
 
-Write-Step "7/7  Writing .vscode config in: $here"
+Write-Step "8/8  Writing .vscode config in: $here"
 $cfg = Write-VsCodeConfigs -Folder $here -gpp $gpp -gdb $gdb
 Write-Ok "written: $cfg"
 
 Write-Step "Smoke test"
-$probe = Join-Path $env:TEMP ("cp_smoke_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+$probe = Join-Path $TempDir ("cp_smoke_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $probe | Out-Null
 $hello = Join-Path $probe "hello.cpp"
 @'
