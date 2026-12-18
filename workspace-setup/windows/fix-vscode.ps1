@@ -19,6 +19,21 @@
 # Desktop / Documents / Downloads / drive roots).
 #   irm https://raw.githubusercontent.com/ahsanjust/cp/main/workspace-setup/windows/fix-vscode.ps1 | iex
 #
+# IF POWERSHELL BLOCKS THIS SCRIPT ("running scripts is disabled",
+# "malicious content", AMSI/Defender warning), use this instead:
+#   $f="$env:USERPROFILE\fix-vscode.ps1"
+#   (New-Object Net.WebClient).DownloadFile("https://raw.githubusercontent.com/ahsanjust/cp/main/workspace-setup/windows/fix-vscode.ps1",$f)
+#   Unblock-File $f
+#   powershell -ExecutionPolicy Bypass -File $f
+#
+# WHAT THIS SCRIPT CHANGES ON YOUR PC:
+#   - may install g++/gdb, VS Code, and 3 VS Code extensions
+#   - appends the compiler bin folder to your USER PATH (nothing else on PATH)
+#   - writes .vscode\ config files in one folder (old ones are backed up)
+#   - writes cp-setup-log.txt next to them
+#   It does not touch the registry, does not disable security features, and
+#   does not install anything to C:\Windows.
+#
 # After it finishes: close VS Code COMPLETELY and reopen it.
 
 $ErrorActionPreference = "Continue"
@@ -29,15 +44,33 @@ try {
         [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch { }
 
-function Write-Step ($msg) { Write-Host "`n==> $msg" -ForegroundColor Cyan }
-function Write-Ok ($msg)   { Write-Host " [ok] $msg" -ForegroundColor Green }
-function Write-Warn ($msg) { Write-Host " [!] $msg" -ForegroundColor Yellow }
+# ---------------------------------------------------------------- logging
+# Everything printed also goes to a log file, so a student can send one file
+# instead of describing the error in words.
+$LogFile = Join-Path (Get-Location).Path "cp-setup-log.txt"
+try { Set-Content -Path $LogFile -Value "cp-setup-log  $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" -Encoding UTF8 } catch { $LogFile = $null }
+
+function Write-Log ($line) {
+    if (-not $LogFile) { return }
+    try { Add-Content -Path $LogFile -Value $line -Encoding UTF8 } catch { }
+}
+function Write-Step ($msg) { Write-Host "`n==> $msg" -ForegroundColor Cyan;     Write-Log "`n==> $msg" }
+function Write-Ok ($msg)   { Write-Host " [ok] $msg" -ForegroundColor Green;    Write-Log " [ok] $msg" }
+function Write-Warn ($msg) { Write-Host " [!] $msg" -ForegroundColor Yellow;    Write-Log " [!] $msg" }
+
+# ---------------------------------------------------------------- architecture
+# Snapdragon/ARM64 laptops need a different VS Code build, and the MinGW
+# toolchain is x86/x64 only (it runs under emulation there).
+$Arch = "x64"
+if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64" -or $env:PROCESSOR_ARCHITEW6432 -eq "ARM64") {
+    $Arch = "arm64"
+}
 
 $WinLibsId = "BrechtSanders.WinLibs.POSIX.UCRT"
 $Msys2Id   = "MSYS2.MSYS2"
 $VsCodeId  = "Microsoft.VisualStudioCode"
 $Msys2Sfx  = "https://github.com/msys2/msys2-installer/releases/download/nightly-x86_64/msys2-base-x86_64-latest.sfx.exe"
-$VsCodeUrl = "https://update.code.visualstudio.com/latest/win32-x64-user/stable"
+$VsCodeUrl = "https://update.code.visualstudio.com/latest/win32-$Arch-user/stable"
 
 # TEMP is not guaranteed to be set; fall back until we find a writable place.
 $TempDir = $env:TEMP
@@ -45,6 +78,8 @@ if (-not $TempDir) { $TempDir = $env:TMP }
 if (-not $TempDir) { $TempDir = $env:USERPROFILE }
 if (-not $TempDir) { $TempDir = "." }
 if (-not (Test-Path $TempDir)) { New-Item -ItemType Directory -Force -Path $TempDir | Out-Null }
+
+Write-Log "arch: $Arch | powershell: $($PSVersionTable.PSVersion) | temp: $TempDir"
 
 # winget installs portable packages behind symlinks in ...\WinGet\Links.
 # Those shims break DLL loading for MinGW (ArchiveBinariesDependOnPath), so
@@ -203,6 +238,8 @@ function Install-Gpp {
         }
     }
     if (Test-Path "C:\msys64\usr\bin\bash.exe") {
+        # a fresh MSYS2 fails the first sync without an initialised keyring
+        & "C:\msys64\usr\bin\bash.exe" -lc "pacman-key --init 2>/dev/null; pacman-key --populate msys2 2>/dev/null; true"
         & "C:\msys64\usr\bin\bash.exe" -lc "pacman -Sy --noconfirm"
         & "C:\msys64\usr\bin\bash.exe" -lc "pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-gdb"
         $g = Get-Gpp
@@ -237,15 +274,26 @@ function Get-VsCodeVersion ($codePath) {
     return $null
 }
 
-# Latest stable version + installer URL straight from Microsoft's update API
+# Latest stable version + installer URL + sha256 straight from Microsoft's update API
 function Get-LatestVsCode {
-    $api = "https://update.code.visualstudio.com/api/update/win32-x64-user/stable/latest"
+    $api = "https://update.code.visualstudio.com/api/update/win32-$Arch-user/stable/latest"
     try {
         $j = Invoke-RestMethod -Uri $api -UseBasicParsing -ErrorAction Stop
         $ver = $j.productVersion
         if (-not $ver) { $ver = $j.name }
-        return [pscustomobject]@{ Version = $ver; Url = $j.url }
+        return [pscustomobject]@{ Version = $ver; Url = $j.url; Sha256 = $j.sha256hash }
     } catch { return $null }
+}
+
+# Compare a downloaded file against Microsoft's published sha256, when known.
+function Test-Sha256 ($path, $expected) {
+    if (-not $expected) { Write-Warn "no published checksum - skipping integrity check"; return $true }
+    try {
+        $actual = (Get-FileHash -Path $path -Algorithm SHA256).Hash
+        if ($actual -eq $expected.ToUpper()) { Write-Ok "checksum verified"; return $true }
+        Write-Warn "checksum MISMATCH (expected $expected, got $actual)"
+        return $false
+    } catch { Write-Warn "could not verify checksum: $($_.Exception.Message)"; return $true }
 }
 
 function Update-VsCode ($codePath) {
@@ -275,6 +323,10 @@ function Update-VsCode ($codePath) {
     $exe = Join-Path $TempDir "VSCodeUpdate.exe"
     try {
         Invoke-WebRequest -Uri $latest.Url -OutFile $exe -UseBasicParsing
+        if (-not (Test-Sha256 $exe $latest.Sha256)) {
+            Write-Warn "refusing to run an unverified installer"
+            return $false
+        }
         Start-Process -FilePath $exe -ArgumentList "/VERYSILENT", "/MERGETASKS=!runcode" -Wait
         $now = Get-VsCodeVersion (Get-VsCode)
         if ($now) { Write-Ok "updated via installer to $now" }
@@ -290,6 +342,11 @@ function Write-VsCodeConfigs ($Folder, $gpp, $gdb) {
     if (Test-Path $dir) {
         $bak = Join-Path $Folder (".vscode-backup-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
         Copy-Item -Path $dir -Destination $bak -Recurse -Force -ErrorAction SilentlyContinue
+        # keep only the 3 newest backups so re-runs do not pile up
+        $old = Get-ChildItem -Path $Folder -Directory -Force -Filter ".vscode-backup-*" `
+                -ErrorAction SilentlyContinue |
+                Sort-Object Name -Descending | Select-Object -Skip 3
+        foreach ($o in $old) { Remove-Item -Path $o.FullName -Recurse -Force -ErrorAction SilentlyContinue }
     }
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
 
@@ -301,13 +358,22 @@ function Write-VsCodeConfigs ($Folder, $gpp, $gdb) {
     $incDir = ""
     if ($gpp) { $incDir = Join-Path (Split-Path (Split-Path $gpp)) "include" }
 
+    # VS Code runs the build "command" through cmd.exe. If the compiler path
+    # contains a space (e.g. C:\Users\Ahsanul Haque\...\g++.exe) it must be
+    # wrapped in quotes, otherwise the build task dies with
+    # "The term 'C:\Users\Ahsanul' is not recognized".
+    $compilerCmd = $compiler
+    if ($compiler -match "\s") { $compilerCmd = "`"$compiler`"" }
+
     $exePath = '${fileDirname}\${fileBasenameNoExtension}.exe'
 
     # space-safe launcher: Code Runner shells out through cmd, so quoting
     # inside executorMap is fragile. A .cmd wrapper sidesteps that entirely.
+    # chcp 65001 makes non-ASCII folder names (e.g. Bangla) survive cmd.exe.
     $runner = Join-Path $dir "run_cpp.cmd"
     $lines = @(
         "@echo off"
+        "chcp 65001 >nul 2>&1"
         "setlocal"
         "`"$compiler`" -std=c++17 `"%~1`" -o `"%~dpn1.exe`""
         "if errorlevel 1 exit /b 1"
@@ -321,7 +387,7 @@ function Write-VsCodeConfigs ($Folder, $gpp, $gdb) {
             [ordered]@{
                 label          = "build"
                 type           = "shell"
-                command        = $compiler
+                command        = $compilerCmd
                 args           = @("-g", "-std=c++17", '${file}', "-o", $exePath)
                 group          = [ordered]@{ kind = "build"; isDefault = $true }
                 problemMatcher = @('$gcc')
@@ -405,6 +471,18 @@ if (-not $here) {
     Write-Warn "if your code is elsewhere, cd into it and re-run this script"
 } else {
     Write-Ok "project folder: $here"
+}
+
+# put the log next to the code, not in whatever folder the shell started in
+$newLog = Join-Path $here "cp-setup-log.txt"
+if ($LogFile -ne $newLog) {
+    $LogFile = $newLog
+    try { Add-Content -Path $LogFile -Value "`nproject folder: $here" -Encoding UTF8 } catch { $LogFile = $null }
+}
+
+if ($Arch -eq "arm64") {
+    Write-Warn "ARM64 Windows detected - installing the ARM64 build of VS Code"
+    Write-Warn "the MinGW toolchain is x64 and will run under emulation (slower but works)"
 }
 
 Write-Step "1/8  Looking for a C++ compiler"
@@ -491,7 +569,39 @@ if ($gpp) {
 }
 Remove-Item -Recurse -Force $probe -ErrorAction SilentlyContinue
 
+# ---------------------------------------------------------------- summary
+Write-Host "`n---------------- SUMMARY ----------------" -ForegroundColor Cyan
+Write-Log "`n---------------- SUMMARY ----------------"
+
+$smokeOk = (Test-Path $cfg)
+$gppVer = "missing"
+if ($gpp) { try { $gppVer = (& $gpp --version 2>$null | Select-Object -First 1) } catch { $gppVer = "error" } }
+$gdbVer = "missing"
+if ($gdb) { try { $gdbVer = (& $gdb --version 2>$null | Select-Object -First 1) } catch { $gdbVer = "error" } }
+$codeVer = "missing"
+if ($code) { $codeVer = Get-VsCodeVersion $code }
+
+$rows = @(
+    @("project folder", $here),
+    @("g++",            $gppVer),
+    @("gdb",            $gdbVer),
+    @("VS Code",        "$codeVer  ($Arch)"),
+    @(".vscode config", $(if ($smokeOk) { "written" } else { "FAILED" })),
+    @("PATH",           $(if ($gpp) { "set" } else { "not set" })),
+    @("log file",       $LogFile)
+)
+foreach ($r in $rows) {
+    $line = "  {0,-16} : {1}" -f $r[0], $r[1]
+    Write-Host $line
+    Write-Log $line
+}
+
 Write-Host "`nDone." -ForegroundColor Cyan
 Write-Host "Close VS Code COMPLETELY, reopen it, then open this folder:" -ForegroundColor Cyan
 Write-Host "  $here" -ForegroundColor Cyan
 Write-Host "Use the Run Code button to run, or F5 to debug." -ForegroundColor Cyan
+if ($LogFile) {
+    Write-Host "`nIf something is still broken, send this file to your TA:" -ForegroundColor Yellow
+    Write-Host "  $LogFile" -ForegroundColor Yellow
+}
+Write-Log "`nDone. Reopen VS Code completely."
