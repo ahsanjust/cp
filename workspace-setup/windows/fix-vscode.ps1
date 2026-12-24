@@ -36,9 +36,11 @@
 
 $ErrorActionPreference = "Continue"
 $SavedProgress = $ProgressPreference
-# PowerShell 5.1's download progress bar slows Invoke-WebRequest by 10x-50x.
+# Hide PowerShell's slow blue overlay bar; we draw our own fast inline bars.
 $ProgressPreference = "SilentlyContinue"
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$TotalSteps = 8
+$StartTime = Get-Date
 
 try {
 
@@ -80,6 +82,35 @@ function Invoke-SafeRemove ($path) {
     }
 }
 
+function Format-Bar ($current, $total, $width = 20) {
+    if ($total -le 0) { return ("-" * $width) }
+    $ratio = [Math]::Max(0, [Math]::Min(1, ($current / [double]$total)))
+    $filled = [int][Math]::Round($ratio * $width)
+    $empty = $width - $filled
+    return ("#" * $filled) + ("-" * $empty)
+}
+
+function Format-Duration ($seconds) {
+    if ($seconds -lt 0 -or [double]::IsNaN($seconds) -or [double]::IsInfinity($seconds)) { return "--" }
+    $s = [int][Math]::Round($seconds)
+    if ($s -lt 60) { return "${s}s" }
+    $m = [int][Math]::Floor($s / 60)
+    $rem = $s % 60
+    return "${m}m ${rem}s"
+}
+
+function Write-Banner {
+    Write-Host ""
+    Write-Host "==============================================================" -ForegroundColor Cyan
+    Write-Host "  VS Code C++ Repair Tool  (Windows)" -ForegroundColor White
+    Write-Host "==============================================================" -ForegroundColor Cyan
+    Write-Host "  Checks and fixes g++, gdb, PATH, VS Code, extensions, and" -ForegroundColor Gray
+    Write-Host "  .vscode config files automatically." -ForegroundColor Gray
+    Write-Host "  Your .cpp files will NOT be deleted or modified." -ForegroundColor Gray
+    Write-Host "  Existing .vscode configs are backed up before any change." -ForegroundColor Gray
+    Write-Host "==============================================================" -ForegroundColor Cyan
+}
+
 # ---------------------------------------------------------------- temp + logging
 # Initialize TEMP before logging so read-only CWDs (like C:\WINDOWS\System32)
 # silently fall back to %TEMP%\cp-setup-log.txt instead of printing red errors.
@@ -110,9 +141,129 @@ function Write-Log ($line) {
     if (-not $LogFile) { return }
     try { Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8 -ErrorAction Stop } catch { }
 }
-function Write-Step ($msg) { Write-Host "`n==> $msg" -ForegroundColor Cyan;     Write-Log "`n==> $msg" }
-function Write-Ok ($msg)   { Write-Host " [ok] $msg" -ForegroundColor Green;    Write-Log " [ok] $msg" }
-function Write-Warn ($msg) { Write-Host " [!] $msg" -ForegroundColor Yellow;    Write-Log " [!] $msg" }
+
+function Write-Step ($num, $msg) {
+    $bar = Format-Bar $num $TotalSteps 16
+    $pct = [int][Math]::Round(($num / [double]$TotalSteps) * 100)
+    $header = "`n[$bar] {0,3}%  Step {1}/{2} - {3}" -f $pct, $num, $TotalSteps, $msg
+    Write-Host $header -ForegroundColor Cyan
+    Write-Log "`n==> Step $num/$TotalSteps - $msg"
+}
+
+function Write-Ok ($msg)   { Write-Host "  [ok]   $msg" -ForegroundColor Green;  Write-Log "  [ok]   $msg" }
+function Write-Info ($msg) { Write-Host "  [...]  $msg" -ForegroundColor Gray;   Write-Log "  [...]  $msg" }
+function Write-Warn ($msg) { Write-Host "  [warn] $msg" -ForegroundColor Yellow; Write-Log "  [warn] $msg" }
+function Write-Fail ($msg) { Write-Host "  [fail] $msg" -ForegroundColor Red;    Write-Log "  [fail] $msg" }
+
+# Fast streaming download with a clean inline bar (%, MB, speed, ETA).
+# Falls back to curl.exe (built into Win10/11) and finally Invoke-WebRequest.
+function Invoke-FileDownload ($url, $outFile, $label) {
+    if (-not $label) { $label = Split-Path -Path $outFile -Leaf }
+    Write-Info "Downloading $label..."
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $resp = $null
+    $inStream = $null
+    $outStream = $null
+
+    try {
+        $req = [Net.HttpWebRequest]::Create($url)
+        $req.AllowAutoRedirect = $true
+        $req.UserAgent = "cp-fix-vscode/1.0"
+        $req.Timeout = 30000
+        $req.ReadWriteTimeout = 30000
+
+        $resp = $req.GetResponse()
+        $total = $resp.ContentLength
+        $inStream = $resp.GetResponseStream()
+        $outStream = [IO.File]::Create($outFile)
+
+        $buffer = New-Object byte[] 65536
+        $downloaded = [long]0
+        $lastDrawMs = -500
+        $lastWidth = 0
+
+        while ($true) {
+            $read = $inStream.Read($buffer, 0, $buffer.Length)
+            if ($read -le 0) { break }
+            $outStream.Write($buffer, 0, $read)
+            $downloaded += $read
+
+            $elapsedMs = $sw.ElapsedMilliseconds
+            if (($elapsedMs - $lastDrawMs) -ge 200) {
+                $lastDrawMs = $elapsedMs
+                $elapsedSec = [Math]::Max(0.1, ($elapsedMs / 1000.0))
+                $mbDone = $downloaded / 1MB
+                $speed = $mbDone / $elapsedSec
+
+                if ($total -gt 0) {
+                    $mbTotal = $total / 1MB
+                    $pct = [int][Math]::Min(100, [Math]::Round(($downloaded * 100.0) / $total))
+                    $bar = Format-Bar $downloaded $total 24
+                    $eta = if ($speed -gt 0.01) { ($mbTotal - $mbDone) / $speed } else { -1 }
+                    $line = "  [{0}] {1,3}%  {2,5:N1}/{3,5:N1} MB  {4,4:N1} MB/s  ETA {5}" -f `
+                            $bar, $pct, $mbDone, $mbTotal, $speed, (Format-Duration $eta)
+                } else {
+                    $line = "  [downloading...]  {0,5:N1} MB  {1,4:N1} MB/s  elapsed {2}" -f `
+                            $mbDone, $speed, (Format-Duration $elapsedSec)
+                }
+
+                $pad = if ($lastWidth -gt $line.Length) { " " * ($lastWidth - $line.Length) } else { "" }
+                $lastWidth = $line.Length
+                Write-Host ("`r" + $line + $pad) -NoNewline -ForegroundColor White
+            }
+        }
+
+        $sw.Stop()
+        $elapsedSec = [Math]::Max(0.1, $sw.Elapsed.TotalSeconds)
+        $mbDone = $downloaded / 1MB
+        $avgSpeed = $mbDone / $elapsedSec
+        $finalBar = Format-Bar 1 1 24
+        $finalLine = "  [{0}] 100%  {1:N1} MB in {2} ({3:N1} MB/s)" -f `
+                     $finalBar, $mbDone, (Format-Duration $elapsedSec), $avgSpeed
+        $pad = if ($lastWidth -gt $finalLine.Length) { " " * ($lastWidth - $finalLine.Length) } else { "" }
+        Write-Host ("`r" + $finalLine + $pad) -ForegroundColor Green
+        Write-Log "  [ok]   Downloaded $label ($('{0:N1}' -f $mbDone) MB in $(Format-Duration $elapsedSec))"
+        return $true
+    } catch {
+        Write-Host ""
+        $netErr = $_.Exception.Message
+        if ($outStream) { $outStream.Dispose(); $outStream = $null }
+        if ($inStream)  { $inStream.Dispose();  $inStream = $null }
+        if ($resp)      { $resp.Close();        $resp = $null }
+        Invoke-SafeRemove $outFile
+
+        # Fallback 1: native Windows curl.exe (great for proxies and flaky Wi-Fi)
+        if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+            Write-Warn "retrying download with curl.exe..."
+            try {
+                & curl.exe -fL --retry 2 --progress-bar -o $outFile $url
+                if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $outFile)) {
+                    Write-Ok "Downloaded $label"
+                    return $true
+                }
+            } catch { }
+            Invoke-SafeRemove $outFile
+        }
+
+        # Fallback 2: PowerShell Invoke-WebRequest
+        try {
+            Write-Warn "retrying download with Invoke-WebRequest..."
+            Invoke-WebRequest -Uri $url -OutFile $outFile -UseBasicParsing -ErrorAction Stop
+            if (Test-Path -LiteralPath $outFile) {
+                Write-Ok "Downloaded $label"
+                return $true
+            }
+        } catch {
+            Write-Fail "Download failed for $label : $($_.Exception.Message) (first error: $netErr)"
+        }
+        Invoke-SafeRemove $outFile
+        return $false
+    } finally {
+        if ($outStream) { $outStream.Dispose() }
+        if ($inStream)  { $inStream.Dispose() }
+        if ($resp)      { $resp.Close() }
+    }
+}
 
 # ---------------------------------------------------------------- architecture
 # Snapdragon/ARM64 laptops need a different VS Code build, and the MinGW
@@ -128,6 +279,7 @@ $VsCodeId  = "Microsoft.VisualStudioCode"
 $Msys2Sfx  = "https://github.com/msys2/msys2-installer/releases/download/nightly-x86_64/msys2-base-x86_64-latest.sfx.exe"
 $VsCodeUrl = "https://update.code.visualstudio.com/latest/win32-$Arch-user/stable"
 
+Write-Banner
 Write-Log "arch: $Arch | powershell: $($PSVersionTable.PSVersion) | cwd: $cwdPath | temp: $TempDir"
 
 # winget installs portable packages behind symlinks in ...\WinGet\Links.
@@ -298,6 +450,7 @@ function Find-ProjectFolder {
 function Install-Gpp {
     # Route A: winget WinLibs (portable, ships g++ and gdb)
     if (Get-Command winget -ErrorAction SilentlyContinue) {
+        Write-Info "Installing WinLibs MinGW-w64 via winget (usually 1-3 min, please wait)..."
         try {
             winget install --id $WinLibsId -e --silent `
                 --accept-source-agreements --accept-package-agreements
@@ -309,6 +462,7 @@ function Install-Gpp {
     # Route B: MSYS2 + pacman gcc/gdb
     if (-not (Test-Path -LiteralPath "C:\msys64\usr\bin\bash.exe")) {
         if (Get-Command winget -ErrorAction SilentlyContinue) {
+            Write-Info "Trying MSYS2 via winget (fallback)..."
             try {
                 winget install --id $Msys2Id -e --silent `
                     --accept-source-agreements --accept-package-agreements
@@ -317,11 +471,11 @@ function Install-Gpp {
         if (-not (Test-Path -LiteralPath "C:\msys64\usr\bin\bash.exe")) {
             $sfx = Join-Path $TempDir "msys2-base.sfx.exe"
             try {
-                Write-Warn "downloading MSYS2 (~90 MB)..."
-                Invoke-WebRequest -Uri $Msys2Sfx -OutFile $sfx -UseBasicParsing -ErrorAction Stop
-                Start-Process -FilePath $sfx -ArgumentList "-y", "-oC:\" -Wait
-            } catch {
-                Write-Warn "MSYS2 download failed: $($_.Exception.Message)"
+                $ok = Invoke-FileDownload $Msys2Sfx $sfx "MSYS2 base installer"
+                if ($ok) {
+                    Write-Info "Extracting MSYS2 to C:\msys64 (please wait)..."
+                    Start-Process -FilePath $sfx -ArgumentList "-y", "-oC:\" -Wait
+                }
             } finally {
                 Invoke-SafeRemove $sfx
             }
@@ -329,6 +483,7 @@ function Install-Gpp {
     }
     if (Test-Path -LiteralPath "C:\msys64\usr\bin\bash.exe") {
         # a fresh MSYS2 fails the first sync without an initialised keyring
+        Write-Info "Installing gcc and gdb inside MSYS2 (this can take 1-2 min)..."
         & "C:\msys64\usr\bin\bash.exe" -lc "pacman-key --init 2>/dev/null; pacman-key --populate msys2 2>/dev/null; true"
         & "C:\msys64\usr\bin\bash.exe" -lc "pacman -Sy --noconfirm"
         & "C:\msys64\usr\bin\bash.exe" -lc "pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-gdb"
@@ -340,6 +495,7 @@ function Install-Gpp {
 
 function Install-VsCode {
     if (Get-Command winget -ErrorAction SilentlyContinue) {
+        Write-Info "Installing VS Code via winget (please wait)..."
         try {
             winget install --id $VsCodeId -e --silent `
                 --accept-source-agreements --accept-package-agreements
@@ -350,11 +506,11 @@ function Install-VsCode {
     }
     $exe = Join-Path $TempDir "VSCodeUserSetup.exe"
     try {
-        Write-Warn "downloading VS Code (~100 MB)..."
-        Invoke-WebRequest -Uri $VsCodeUrl -OutFile $exe -UseBasicParsing -ErrorAction Stop
-        Start-Process -FilePath $exe -ArgumentList "/VERYSILENT", "/MERGETASKS=!runcode" -Wait
-    } catch {
-        Write-Warn "VS Code download failed: $($_.Exception.Message)"
+        $ok = Invoke-FileDownload $VsCodeUrl $exe "VS Code installer ($Arch)"
+        if ($ok) {
+            Write-Info "Running VS Code setup silently (usually 20-40s, please wait)..."
+            Start-Process -FilePath $exe -ArgumentList "/VERYSILENT", "/MERGETASKS=!runcode" -Wait
+        }
     } finally {
         Invoke-SafeRemove $exe
     }
@@ -390,8 +546,8 @@ function Test-Sha256 ($path, $expected) {
     if (-not $expected) { Write-Warn "no published checksum - skipping integrity check"; return $true }
     try {
         $actual = (Get-FileHash -Path $path -Algorithm SHA256 -ErrorAction Stop).Hash
-        if ($actual -eq $expected.ToUpper()) { Write-Ok "checksum verified"; return $true }
-        Write-Warn "checksum MISMATCH (expected $expected, got $actual)"
+        if ($actual -eq $expected.ToUpper()) { Write-Ok "checksum verified (SHA-256 OK)"; return $true }
+        Write-Fail "checksum MISMATCH (expected $expected, got $actual)"
         return $false
     } catch { Write-Warn "could not verify checksum: $($_.Exception.Message)"; return $true }
 }
@@ -400,6 +556,7 @@ function Update-VsCode ($codePath) {
     $cur = Get-VsCodeVersion $codePath
     if (-not $cur) { Write-Warn "could not read installed VS Code version - skipping update check"; return $false }
 
+    Write-Info "Checking latest VS Code version online..."
     $latest = Get-LatestVsCode
     if (-not $latest) { Write-Warn "could not reach Microsoft update API - skipping update check"; return $false }
     Write-Ok "installed: $cur  |  latest stable: $($latest.Version)"
@@ -412,8 +569,9 @@ function Update-VsCode ($codePath) {
     }
     if (-not $needUpdate) { Write-Ok "VS Code is already up to date"; return $true }
 
-    Write-Warn "VS Code is outdated ($cur -> $($latest.Version)) - updating"
+    Write-Info "VS Code update available ($cur -> $($latest.Version)) - updating safely..."
     if (Get-Command winget -ErrorAction SilentlyContinue) {
+        Write-Info "Trying upgrade via winget..."
         try {
             winget upgrade --id $VsCodeId -e --silent `
                 --accept-source-agreements --accept-package-agreements
@@ -421,15 +579,17 @@ function Update-VsCode ($codePath) {
             if ($now -and $now -eq $latest.Version) { Write-Ok "updated via winget to $now"; return $true }
         } catch { }
     }
-    # winget cannot upgrade a manually-installed copy - run the installer directly
+    # winget cannot upgrade a manually-installed copy - download & verify directly
     $exe = Join-Path $TempDir "VSCodeUpdate.exe"
     try {
-        Write-Warn "downloading VS Code update (~100 MB)..."
-        Invoke-WebRequest -Uri $latest.Url -OutFile $exe -UseBasicParsing -ErrorAction Stop
+        $ok = Invoke-FileDownload $latest.Url $exe "VS Code $($latest.Version) ($Arch)"
+        if (-not $ok) { return $false }
+        Write-Info "Verifying installer integrity..."
         if (-not (Test-Sha256 $exe $latest.Sha256)) {
-            Write-Warn "refusing to run an unverified installer"
+            Write-Fail "refusing to run an unverified installer"
             return $false
         }
+        Write-Info "Applying VS Code update silently (usually 20-40s, please wait)..."
         Start-Process -FilePath $exe -ArgumentList "/VERYSILENT", "/MERGETASKS=!runcode" -Wait
         $now = Get-VsCodeVersion (Get-VsCode)
         if ($now) { Write-Ok "updated via installer to $now" }
@@ -447,6 +607,7 @@ function Write-VsCodeConfigs ($Folder, $gpp, $gdb) {
     if (Test-Path -LiteralPath $dir) {
         $bak = Join-Path $Folder (".vscode-backup-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
         Copy-Item -LiteralPath $dir -Destination $bak -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Info "Backed up existing .vscode to $(Split-Path -Path $bak -Leaf)"
         # keep only the 3 newest backups so re-runs do not pile up
         $old = Get-ChildItem -LiteralPath $Folder -Directory -Force -Filter ".vscode-backup-*" `
                 -ErrorAction SilentlyContinue |
@@ -585,9 +746,8 @@ function Write-VsCodeConfigs ($Folder, $gpp, $gdb) {
 
 # ============================================================ main
 
-# The script can be started from anywhere (irm | iex runs in the current
-# shell folder). Find the folder that actually holds the student's .cpp files.
-Write-Step "0/8  Locating your project folder"
+Write-Step 0 "Locating your project folder"
+Write-Info "Scanning current folder, VS Code recent folders, and Desktop/Documents..."
 $here = Find-ProjectFolder
 if (-not $here) {
     $fallback = (Get-Location).Path
@@ -630,24 +790,29 @@ if ($Arch -eq "arm64") {
     Write-Warn "the MinGW toolchain is x64 and will run under emulation (slower but works)"
 }
 
-Write-Step "1/8  Looking for a C++ compiler"
+Write-Step 1 "Checking C++ compiler (g++)"
 $gpp = Get-Gpp
 if ($gpp) {
     Write-Ok "g++ found: $gpp"
 } else {
-    Write-Warn "g++ not found - installing"
-    Write-Step "2/8  Installing MinGW-w64 (WinLibs) / MSYS2 fallback"
-    $gpp = Install-Gpp
-    if ($gpp) { Write-Ok "installed: $gpp" }
-    else { Write-Warn "g++ still missing - install MinGW-w64 manually and re-run" }
+    Write-Warn "g++ not found - will install it in Step 2"
 }
 
-Write-Step "3/8  Looking for a debugger (gdb)"
+Write-Step 2 "Installing MinGW-w64 compiler (if needed)"
+if ($gpp) {
+    Write-Ok "already installed - skipped"
+} else {
+    $gpp = Install-Gpp
+    if ($gpp) { Write-Ok "installed: $gpp" }
+    else { Write-Fail "g++ still missing - install MinGW-w64 manually and re-run" }
+}
+
+Write-Step 3 "Checking debugger (gdb)"
 $gdb = Get-Gdb $gpp
 if ($gdb) { Write-Ok "gdb found: $gdb" }
-else { Write-Warn "gdb not found - compiling/running still works, F5 debugging will not" }
+else { Write-Warn "gdb not found - compiling/running works, F5 debugging will not" }
 
-Write-Step "4/8  Configuring PATH"
+Write-Step 4 "Configuring PATH"
 if ($gpp) {
     $bin = Split-Path -Path $gpp -Parent
     if ($bin) {
@@ -657,62 +822,79 @@ if ($gpp) {
             if (-not (Test-PathHasDir $userPath $bin)) {
                 $updated = if ($userPath.Trim()) { $userPath.TrimEnd(";") + ";" + $bin } else { $bin }
                 [Environment]::SetEnvironmentVariable("Path", $updated, "User")
+                Write-Ok "added to User PATH: $bin"
+            } else {
+                Write-Ok "User PATH already includes: $bin"
             }
-            Write-Ok "User PATH includes $bin"
         } catch { Write-Warn "could not update User PATH: $($_.Exception.Message)" }
         if (-not (Test-PathHasDir $env:Path $bin)) {
             $env:Path = if ($env:Path) { "$bin;$env:Path" } else { $bin }
         }
-        Write-Ok "session PATH updated"
+        Write-Ok "session PATH ready"
     }
+} else {
+    Write-Warn "skipped: no compiler found"
 }
 
-Write-Step "5/8  Looking for VS Code"
+Write-Step 5 "Checking VS Code"
 $code = Get-VsCode
 if (-not $code) {
     Write-Warn "VS Code not found - installing"
     $code = Install-VsCode
 }
-if ($code) { Write-Ok "VS Code: $code" }
-else { Write-Warn "VS Code install failed - download from code.visualstudio.com" }
+if ($code) { Write-Ok "VS Code found: $code" }
+else { Write-Fail "VS Code install failed - download from code.visualstudio.com" }
 
-Write-Step "6/8  Checking VS Code version (update if outdated)"
+Write-Step 6 "Checking VS Code updates"
 if ($code) { $null = Update-VsCode $code }
+else { Write-Warn "skipped: VS Code not installed" }
 
-Write-Step "7/8  Installing extensions (C/C++, Code Runner, CPH)"
+Write-Step 7 "Installing VS Code extensions"
 if ($code) {
-    $exts = @("ms-vscode.cpptools",
-              "formulahendry.code-runner",
-              "DivyanshuAgrawal.competitive-programming-helper")
+    $exts = @(
+        @{ Id = "ms-vscode.cpptools";                             Name = "C/C++ (IntelliSense & Debug)" },
+        @{ Id = "formulahendry.code-runner";                      Name = "Code Runner" },
+        @{ Id = "DivyanshuAgrawal.competitive-programming-helper"; Name = "CPH (Competitive Programming Helper)" }
+    )
+    Write-Info "Checking currently installed extensions..."
     $installed = @()
     try {
         $installed = @(& $code --list-extensions 2>$null | ForEach-Object { "$_".Trim().ToLower() })
     } catch { }
+    $idx = 0
     foreach ($ext in $exts) {
-        if ($installed -contains $ext.ToLower()) {
-            Write-Ok "already installed: $ext"
+        $idx++
+        $prefix = "[$idx/$($exts.Count)] $($ext.Name)"
+        if ($installed -contains $ext.Id.ToLower()) {
+            Write-Ok "$prefix - already installed"
             continue
         }
+        Write-Info "$prefix - installing..."
         try {
-            & $code --install-extension $ext --force | Out-Null
-            if ($LASTEXITCODE -eq 0) { Write-Ok "installed: $ext" }
-            else { Write-Warn "failed to install: $ext (exit $LASTEXITCODE)" }
+            & $code --install-extension $ext.Id --force | Out-Null
+            if ($LASTEXITCODE -eq 0) { Write-Ok "$prefix - installed" }
+            else { Write-Warn "$prefix - failed (exit $LASTEXITCODE)" }
         } catch {
-            Write-Warn "failed to install: $ext ($($_.Exception.Message))"
+            Write-Warn "$prefix - failed ($($_.Exception.Message))"
         }
     }
+} else {
+    Write-Warn "skipped: VS Code not installed"
 }
 
-Write-Step "8/8  Writing .vscode config in: $here"
+Write-Step 8 "Writing .vscode config files"
+Write-Info "Target folder: $here"
 $cfg = $null
 try {
     $cfg = Write-VsCodeConfigs -Folder $here -gpp $gpp -gdb $gdb
-    Write-Ok "written: $cfg"
+    Write-Ok "written: tasks.json, launch.json, settings.json, c_cpp_properties.json, run_cpp.cmd"
 } catch {
-    Write-Warn "could not write .vscode config: $($_.Exception.Message)"
+    Write-Fail "could not write .vscode config: $($_.Exception.Message)"
 }
 
-Write-Step "Smoke test"
+Write-Host "`n[################] 100%  Final Check - Smoke Test" -ForegroundColor Cyan
+Write-Log "`n==> Smoke Test"
+Write-Info "Compiling and running a temporary hello.cpp..."
 $smokeOk = $false
 $probe = Join-Path $TempDir ("cp_smoke_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
 try {
@@ -726,27 +908,30 @@ try {
         if ((Test-Path -LiteralPath $helloExe) -and $LASTEXITCODE -eq 0) {
             $out = & $helloExe 2>&1
             if ($LASTEXITCODE -eq 0 -and ("$out" -match "hello world")) {
-                Write-Host " $out"
-                Write-Ok "compile + run works"
+                Write-Ok "compile + run passed (output: $out)"
                 $smokeOk = $true
             } else {
-                Write-Warn "compiled, but running hello.exe failed (exit $LASTEXITCODE): $out"
+                Write-Fail "compiled, but running hello.exe failed (exit $LASTEXITCODE): $out"
             }
         } else {
-            Write-Warn "compile failed - read the g++ output above"
+            Write-Fail "compile failed - read the g++ output above"
         }
     } else {
         Write-Warn "skipped: no compiler"
     }
 } catch {
-    Write-Warn "smoke test error: $($_.Exception.Message)"
+    Write-Fail "smoke test error: $($_.Exception.Message)"
 } finally {
     Invoke-SafeRemove $probe
 }
 
 # ---------------------------------------------------------------- summary
-Write-Host "`n---------------- SUMMARY ----------------" -ForegroundColor Cyan
-Write-Log "`n---------------- SUMMARY ----------------"
+$totalTime = Format-Duration ((Get-Date) - $StartTime).TotalSeconds
+Write-Host ""
+Write-Host "==============================================================" -ForegroundColor Cyan
+Write-Host "  SUMMARY  (completed in $totalTime)" -ForegroundColor White
+Write-Host "==============================================================" -ForegroundColor Cyan
+Write-Log "`n---------------- SUMMARY ($totalTime) ----------------"
 
 $cfgOk = [bool]($cfg -and (Test-Path -LiteralPath $cfg))
 $gppVer = "missing"
@@ -757,30 +942,35 @@ $codeVer = "missing"
 if ($code) { $codeVer = Get-VsCodeVersion $code }
 
 $rows = @(
-    @("project folder", $here),
-    @("g++",            $gppVer),
-    @("gdb",            $gdbVer),
-    @("VS Code",        "$codeVer  ($Arch)"),
-    @(".vscode config", $(if ($cfgOk) { "written" } else { "FAILED" })),
-    @("smoke test",     $(if ($smokeOk) { "passed" } else { "FAILED / skipped" })),
-    @("PATH",           $(if ($gpp) { "set" } else { "not set" })),
-    @("log file",       $(if ($LogFile) { $LogFile } else { "disabled" }))
+    @("Project folder", $here, ($cfgOk)),
+    @("g++",            $gppVer, ([bool]$gpp)),
+    @("gdb",            $gdbVer, ([bool]$gdb)),
+    @("VS Code",        "$codeVer  ($Arch)", ([bool]$code)),
+    @(".vscode config", $(if ($cfgOk) { "written" } else { "FAILED" }), $cfgOk),
+    @("Smoke test",     $(if ($smokeOk) { "passed" } else { "FAILED / skipped" }), $smokeOk),
+    @("PATH",           $(if ($gpp) { "configured" } else { "not set" }), ([bool]$gpp)),
+    @("Log file",       $(if ($LogFile) { $LogFile } else { "disabled" }), ([bool]$LogFile))
 )
 foreach ($r in $rows) {
     $line = "  {0,-16} : {1}" -f $r[0], $r[1]
-    Write-Host $line
+    $color = if ($r[2]) { "Green" } else { "Yellow" }
+    Write-Host $line -ForegroundColor $color
     Write-Log $line
 }
+Write-Host "==============================================================" -ForegroundColor Cyan
 
-Write-Host "`nDone." -ForegroundColor Cyan
-Write-Host "Close VS Code COMPLETELY, reopen it, then open this folder:" -ForegroundColor Cyan
-Write-Host "  $here" -ForegroundColor Cyan
-Write-Host "Use the Run Code button to run, or F5 to debug." -ForegroundColor Cyan
+Write-Host "`nNext steps:" -ForegroundColor White
+Write-Host "  1. Close VS Code COMPLETELY (not just the tab)." -ForegroundColor Cyan
+Write-Host "  2. Reopen VS Code and open this folder:" -ForegroundColor Cyan
+Write-Host "       $here" -ForegroundColor White
+Write-Host "  3. Click the Run Code button to run, or press F5 to debug." -ForegroundColor Cyan
+
 if ($LogFile) {
-    Write-Host "`nIf something is still broken, send this file to your TA:" -ForegroundColor Yellow
+    Write-Host "`nNeed help? Send this log file to your TA:" -ForegroundColor Yellow
     Write-Host "  $LogFile" -ForegroundColor Yellow
 }
-Write-Log "`nDone. Reopen VS Code completely."
+Write-Host ""
+Write-Log "`nDone ($totalTime). Reopen VS Code completely."
 
 } finally {
     $ProgressPreference = $SavedProgress
