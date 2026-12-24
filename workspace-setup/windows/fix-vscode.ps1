@@ -84,7 +84,7 @@ function Invoke-SafeRemove ($path) {
 
 function Format-Bar ($current, $total, $width = 20) {
     if ($total -le 0) { return ("-" * $width) }
-    $ratio = [Math]::Max(0, [Math]::Min(1, ($current / [double]$total)))
+    $ratio = [Math]::Max(0.0, [Math]::Min(1.0, ([double]$current / [double]$total)))
     $filled = [int][Math]::Round($ratio * $width)
     $empty = $width - $filled
     return ("#" * $filled) + ("-" * $empty)
@@ -589,7 +589,7 @@ function Update-VsCode ($codePath) {
             Write-Fail "refusing to run an unverified installer"
             return $false
         }
-        Write-Info "Applying VS Code update silently (usually 20-40s, please wait)..."
+        Write-Info "Applying VS Code update silently (close VS Code if prompted; usually 20-40s)..."
         Start-Process -FilePath $exe -ArgumentList "/VERYSILENT", "/MERGETASKS=!runcode" -Wait
         $now = Get-VsCodeVersion (Get-VsCode)
         if ($now) { Write-Ok "updated via installer to $now" }
