@@ -23,7 +23,7 @@ irm https://raw.githubusercontent.com/ahsanjust/cp/main/workspace-setup/windows/
 
 ## 🔧 VS Code C++ Not Running? (One-Command Fix)
 
-Got `launch: program '...' does not exist`, or Run/Debug not working even though `g++` is installed? Run this inside the folder where your `.cpp` files live:
+Got `launch: program '...' does not exist`, or Run/Debug not working even though `g++` is installed? Open **Windows PowerShell** (not Command Prompt) and run this from any folder:
 
 ```powershell
 irm https://raw.githubusercontent.com/ahsanjust/cp/main/workspace-setup/windows/fix-vscode.ps1 | iex

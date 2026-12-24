@@ -7,16 +7,14 @@
 #   3) Puts the compiler bin folder on PATH (User scope + current session)
 #   4) Finds VS Code, or installs it (winget -> direct download)
 #   5) Checks the VS Code version and updates it if it is outdated
-#   6) Installs C/C++, Code Runner and CPH extensions
+#   6) Installs missing C/C++, Code Runner and CPH extensions
 #   7) Backs up and rewrites .vscode/{tasks,launch,settings,c_cpp_properties}.json
 #      using absolute compiler/debugger paths + a run_cpp.cmd wrapper, so it
-#      works even in folders with spaces and before PATH refreshes
-#   8) Smoke test: compiles and runs a real hello.cpp
+#      works even in folders with spaces/Unicode and before PATH refreshes
+#   8) Smoke test: compiles and runs a real hello.cpp and checks output
 #
-# Run in PowerShell (Run as Administrator recommended). It can be run from
-# ANY folder - the script locates your project folder itself (current folder
-# with .cpp files -> VS Code's most recently opened folder -> search of
-# Desktop / Documents / Downloads / drive roots).
+# Run in Windows PowerShell (NOT Command Prompt). Can be run from ANY folder —
+# including C:\WINDOWS\System32:
 #   irm https://raw.githubusercontent.com/ahsanjust/cp/main/workspace-setup/windows/fix-vscode.ps1 | iex
 #
 # IF POWERSHELL BLOCKS THIS SCRIPT ("running scripts is disabled",
@@ -27,16 +25,22 @@
 #   powershell -ExecutionPolicy Bypass -File $f
 #
 # WHAT THIS SCRIPT CHANGES ON YOUR PC:
-#   - may install g++/gdb, VS Code, and 3 VS Code extensions
+#   - may install g++/gdb, VS Code, and up to 3 VS Code extensions
 #   - appends the compiler bin folder to your USER PATH (nothing else on PATH)
 #   - writes .vscode\ config files in one folder (old ones are backed up)
-#   - writes cp-setup-log.txt next to them
+#   - writes cp-setup-log.txt next to them (or in %TEMP% if folder is read-only)
 #   It does not touch the registry, does not disable security features, and
 #   does not install anything to C:\Windows.
 #
 # After it finishes: close VS Code COMPLETELY and reopen it.
 
 $ErrorActionPreference = "Continue"
+$SavedProgress = $ProgressPreference
+# PowerShell 5.1's download progress bar slows Invoke-WebRequest by 10x-50x.
+$ProgressPreference = "SilentlyContinue"
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+try {
 
 # Windows PowerShell 5.1 needs TLS 1.2 spelled out before any download.
 try {
@@ -44,15 +48,67 @@ try {
         [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch { }
 
-# ---------------------------------------------------------------- logging
-# Everything printed also goes to a log file, so a student can send one file
-# instead of describing the error in words.
-$LogFile = Join-Path (Get-Location).Path "cp-setup-log.txt"
-try { Set-Content -Path $LogFile -Value "cp-setup-log  $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" -Encoding UTF8 } catch { $LogFile = $null }
+# ---------------------------------------------------------------- helpers
+function Write-Utf8NoBom ($path, $text) {
+    [IO.File]::WriteAllText($path, $text, $Utf8NoBom)
+}
+
+function Test-DirWritable ($dir) {
+    if (-not $dir -or -not (Test-Path -LiteralPath $dir -PathType Container)) { return $false }
+    $probe = Join-Path $dir (".cp_wtest_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+    try {
+        [IO.File]::WriteAllText($probe, "", $Utf8NoBom)
+        Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Test-PathHasDir ($pathList, $target) {
+    if (-not $pathList -or -not $target) { return $false }
+    $norm = $target.TrimEnd("\")
+    foreach ($entry in ($pathList -split ";")) {
+        if ($entry -and ($entry.Trim().TrimEnd("\") -ieq $norm)) { return $true }
+    }
+    return $false
+}
+
+function Invoke-SafeRemove ($path) {
+    if ($path -and (Test-Path -LiteralPath $path)) {
+        Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# ---------------------------------------------------------------- temp + logging
+# Initialize TEMP before logging so read-only CWDs (like C:\WINDOWS\System32)
+# silently fall back to %TEMP%\cp-setup-log.txt instead of printing red errors.
+$TempDir = $null
+foreach ($cand in @($env:TEMP, $env:TMP, $env:USERPROFILE, (Get-Location).Path)) {
+    if (-not $cand) { continue }
+    if (-not (Test-Path -LiteralPath $cand)) {
+        try { New-Item -ItemType Directory -Force -Path $cand -ErrorAction Stop | Out-Null } catch { continue }
+    }
+    if (Test-DirWritable $cand) { $TempDir = $cand; break }
+}
+if (-not $TempDir) { $TempDir = $env:TEMP }
+
+$LogHeader = "cp-setup-log  $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+$LogFile = $null
+$cwdPath = (Get-Location).Path
+foreach ($logDir in @($cwdPath, $TempDir)) {
+    if (-not (Test-DirWritable $logDir)) { continue }
+    $candidateLog = Join-Path $logDir "cp-setup-log.txt"
+    try {
+        Write-Utf8NoBom $candidateLog ($LogHeader + "`r`n")
+        $LogFile = $candidateLog
+        break
+    } catch { }
+}
 
 function Write-Log ($line) {
     if (-not $LogFile) { return }
-    try { Add-Content -Path $LogFile -Value $line -Encoding UTF8 } catch { }
+    try { Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8 -ErrorAction Stop } catch { }
 }
 function Write-Step ($msg) { Write-Host "`n==> $msg" -ForegroundColor Cyan;     Write-Log "`n==> $msg" }
 function Write-Ok ($msg)   { Write-Host " [ok] $msg" -ForegroundColor Green;    Write-Log " [ok] $msg" }
@@ -72,38 +128,42 @@ $VsCodeId  = "Microsoft.VisualStudioCode"
 $Msys2Sfx  = "https://github.com/msys2/msys2-installer/releases/download/nightly-x86_64/msys2-base-x86_64-latest.sfx.exe"
 $VsCodeUrl = "https://update.code.visualstudio.com/latest/win32-$Arch-user/stable"
 
-# TEMP is not guaranteed to be set; fall back until we find a writable place.
-$TempDir = $env:TEMP
-if (-not $TempDir) { $TempDir = $env:TMP }
-if (-not $TempDir) { $TempDir = $env:USERPROFILE }
-if (-not $TempDir) { $TempDir = "." }
-if (-not (Test-Path $TempDir)) { New-Item -ItemType Directory -Force -Path $TempDir | Out-Null }
-
-Write-Log "arch: $Arch | powershell: $($PSVersionTable.PSVersion) | temp: $TempDir"
+Write-Log "arch: $Arch | powershell: $($PSVersionTable.PSVersion) | cwd: $cwdPath | temp: $TempDir"
 
 # winget installs portable packages behind symlinks in ...\WinGet\Links.
 # Those shims break DLL loading for MinGW (ArchiveBinariesDependOnPath), so
-# always resolve back to the real g++.exe inside the package folder.
+# always resolve back to the real executable inside the package folder.
 function Resolve-RealExe ($path) {
     if (-not $path) { return $null }
-    if ($path -notmatch "\\WinGet\\Links\\") { return $path }
+    if ($path -notmatch "\\WinGet\\Links\\") {
+        if (Test-Path -LiteralPath $path) { return $path }
+        return $null
+    }
     try {
-        $item = Get-Item $path -ErrorAction Stop
+        $item = Get-Item -LiteralPath $path -ErrorAction Stop
         if ($item.LinkType -eq "SymbolicLink" -and $item.Target) {
             $t = $item.Target
             if ($t -is [array]) { $t = $t[0] }
-            if (Test-Path $t) { return $t }
+            if ($t -and (Test-Path -LiteralPath $t)) { return $t }
         }
     } catch { }
-    $hit = Get-ChildItem -Path "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" `
-            -Filter "g++.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($hit) { return $hit.FullName }
-    return $path
+    $leaf = Split-Path -Path $path -Leaf
+    $wgPkg = "$env:LOCALAPPDATA\Microsoft\WinGet\Packages"
+    if ($leaf -and (Test-Path -LiteralPath $wgPkg)) {
+        $hit = Get-ChildItem -Path $wgPkg -Filter $leaf -Recurse -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+        if ($hit) { return $hit.FullName }
+    }
+    if (Test-Path -LiteralPath $path) { return $path }
+    return $null
 }
 
 function Get-Gpp {
     $c = Get-Command g++ -ErrorAction SilentlyContinue
-    if ($c) { return (Resolve-RealExe $c.Source) }
+    if ($c -and $c.Source) {
+        $r = Resolve-RealExe $c.Source
+        if ($r) { return $r }
+    }
 
     $candidates = @(
         "C:\msys64\ucrt64\bin\g++.exe",
@@ -114,14 +174,14 @@ function Get-Gpp {
         "C:\w64devkit\bin\g++.exe",
         "C:\ProgramData\chocolatey\bin\g++.exe"
     )
-    foreach ($p in $candidates) { if (Test-Path $p) { return $p } }
+    foreach ($p in $candidates) { if (Test-Path -LiteralPath $p) { return $p } }
 
     foreach ($root in @("$env:LOCALAPPDATA\Microsoft\WinGet\Packages",
+                        "$env:LOCALAPPDATA\Programs",
                         "$env:ProgramFiles",
-                        "${env:ProgramFiles(x86)}",
-                        "$env:LOCALAPPDATA\Programs")) {
-        if ($root -and (Test-Path $root)) {
-            $hit = Get-ChildItem -Path $root -Filter "g++.exe" -Recurse `
+                        "${env:ProgramFiles(x86)}")) {
+        if ($root -and (Test-Path -LiteralPath $root)) {
+            $hit = Get-ChildItem -Path $root -Filter "g++.exe" -Recurse -Depth 6 `
                     -ErrorAction SilentlyContinue | Select-Object -First 1
             if ($hit) { return $hit.FullName }
         }
@@ -131,38 +191,45 @@ function Get-Gpp {
 
 function Get-Gdb ($gpp) {
     $c = Get-Command gdb -ErrorAction SilentlyContinue
-    if ($c) { return (Resolve-RealExe $c.Source) }
+    if ($c -and $c.Source) {
+        $r = Resolve-RealExe $c.Source
+        if ($r) { return $r }
+    }
     if ($gpp) {
-        $sibling = Join-Path (Split-Path $gpp) "gdb.exe"
-        if (Test-Path $sibling) { return $sibling }
+        $gppDir = Split-Path -Path $gpp -Parent
+        if ($gppDir) {
+            $sibling = Join-Path $gppDir "gdb.exe"
+            if (Test-Path -LiteralPath $sibling) { return $sibling }
+        }
     }
     foreach ($p in @("C:\msys64\ucrt64\bin\gdb.exe", "C:\msys64\mingw64\bin\gdb.exe",
                      "C:\mingw64\bin\gdb.exe", "C:\w64devkit\bin\gdb.exe")) {
-        if (Test-Path $p) { return $p }
+        if (Test-Path -LiteralPath $p) { return $p }
     }
     return $null
 }
 
 function Get-VsCode {
     $c = Get-Command code -ErrorAction SilentlyContinue
-    if ($c) { return $c.Source }
+    if ($c -and $c.Source -and (Test-Path -LiteralPath $c.Source)) { return $c.Source }
     foreach ($p in @("$env:LOCALAPPDATA\Programs\Microsoft VS Code\bin\code.cmd",
                      "$env:ProgramFiles\Microsoft VS Code\bin\code.cmd",
                      "${env:ProgramFiles(x86)}\Microsoft VS Code\bin\code.cmd")) {
-        if (Test-Path $p) { return $p }
+        if (Test-Path -LiteralPath $p) { return $p }
     }
     return $null
 }
 
-# The script may be run from anywhere (C:\Users\Name, C:\Windows\System32 if
+# The script may be run from anywhere (C:\Users\Name, C:\WINDOWS\System32 if
 # elevated). Work out the folder that actually holds the student's code:
-#   1) the current folder, if it has .cpp files
-#   2) the most recently opened folder in VS Code's storage
-#   3) Desktop / Documents / Downloads / OneDrive / drive roots (shallow scan)
+#   1) the current folder, if it is writable and has .cpp files
+#   2) the most recently opened / last active folder in VS Code's storage
+#   3) Desktop / Documents / Downloads / OneDrive / drive roots (fast shallow scan)
 function Find-ProjectFolder {
     $cwd = (Get-Location).Path
-    if (Get-ChildItem -Path $cwd -Filter "*.cpp" -File -ErrorAction SilentlyContinue |
-            Select-Object -First 1) {
+    if ((Test-DirWritable $cwd) -and
+        (Get-ChildItem -LiteralPath $cwd -Filter "*.cpp" -File -ErrorAction SilentlyContinue |
+            Select-Object -First 1)) {
         return $cwd
     }
 
@@ -170,26 +237,31 @@ function Find-ProjectFolder {
     foreach ($storage in @(
         "$env:APPDATA\Code\User\globalStorage\storage.json",
         "$env:APPDATA\Code\storage.json")) {
-        if (Test-Path $storage) {
-            try {
-                $j = Get-Content $storage -Raw -ErrorAction Stop | ConvertFrom-Json
-                $uris = @()
-                if ($j.windowsState.openedWindows) {
-                    $uris = $j.windowsState.openedWindows |
-                            ForEach-Object { $_.folder } | Where-Object { $_ }
+        if (-not (Test-Path -LiteralPath $storage)) { continue }
+        try {
+            $j = Get-Content -LiteralPath $storage -Raw -ErrorAction Stop | ConvertFrom-Json
+            $uris = @()
+            if ($j.windowsState) {
+                if ($j.windowsState.lastActiveWindow -and $j.windowsState.lastActiveWindow.folder) {
+                    $uris += $j.windowsState.lastActiveWindow.folder
                 }
-                foreach ($u in $uris) {
-                    $f = $u
-                    if ($f -like "file:///*") { $f = $f.Substring(8) }
-                    $f = [Uri]::UnescapeDataString($f).Replace("/", "\").TrimEnd("\")
-                    if ($f -match '^[A-Za-z]:\\' -and (Test-Path $f)) {
-                        $hit = Get-ChildItem -Path $f -Filter "*.cpp" -File `
-                                -ErrorAction SilentlyContinue | Select-Object -First 1
-                        if ($hit) { return $f }
+                if ($j.windowsState.openedWindows) {
+                    foreach ($w in @($j.windowsState.openedWindows)) {
+                        if ($w -and $w.folder) { $uris += $w.folder }
                     }
                 }
-            } catch { }
-        }
+            }
+            foreach ($u in $uris) {
+                $f = "$u"
+                if ($f -like "file:///*") { $f = $f.Substring(8) }
+                $f = [Uri]::UnescapeDataString($f).Replace("/", "\").TrimEnd("\")
+                if ($f -match '^[A-Za-z]:\\' -and (Test-Path -LiteralPath $f -PathType Container)) {
+                    $hit = Get-ChildItem -LiteralPath $f -Filter "*.cpp" -File `
+                            -ErrorAction SilentlyContinue | Select-Object -First 1
+                    if ($hit -and (Test-DirWritable $f)) { return $f }
+                }
+            }
+        } catch { }
     }
 
     # shallow scan of the usual student folders
@@ -197,19 +269,28 @@ function Find-ProjectFolder {
                "$env:USERPROFILE\Downloads", "$env:USERPROFILE\OneDrive\Desktop",
                "$env:USERPROFILE\OneDrive\Documents")
     foreach ($r in $roots) {
-        if (-not $r -or -not (Test-Path $r)) { continue }
-        $hit = Get-ChildItem -Path $r -Filter "*.cpp" -File -Recurse -Depth 3 `
+        if (-not $r -or -not (Test-Path -LiteralPath $r)) { continue }
+        $hit = Get-ChildItem -LiteralPath $r -Filter "*.cpp" -File -Recurse -Depth 3 `
                 -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($hit) { return $hit.DirectoryName }
+        if ($hit -and (Test-DirWritable $hit.DirectoryName)) { return $hit.DirectoryName }
     }
 
+    # fast drive scan: skip noisy system folders BEFORE recursing
+    $skipDirs = @("Windows", "Program Files", "Program Files (x86)", "ProgramData",
+                  '$Recycle.Bin', "System Volume Information", "Recovery", "PerfLogs")
     foreach ($d in @("C:\", "D:\", "E:\")) {
-        if (-not (Test-Path $d)) { continue }
-        $hit = Get-ChildItem -Path $d -Filter "*.cpp" -File -Recurse -Depth 3 `
-                -ErrorAction SilentlyContinue |
-                Where-Object { $_.FullName -notmatch "\\Windows\\|\\Program Files" } |
+        if (-not (Test-Path -LiteralPath $d)) { continue }
+        $hit = Get-ChildItem -LiteralPath $d -Filter "*.cpp" -File -ErrorAction SilentlyContinue |
                 Select-Object -First 1
-        if ($hit) { return $hit.DirectoryName }
+        if ($hit -and (Test-DirWritable $hit.DirectoryName)) { return $hit.DirectoryName }
+
+        $topDirs = Get-ChildItem -LiteralPath $d -Directory -ErrorAction SilentlyContinue |
+                   Where-Object { $skipDirs -notcontains $_.Name }
+        foreach ($td in $topDirs) {
+            $hit = Get-ChildItem -LiteralPath $td.FullName -Filter "*.cpp" -File -Recurse -Depth 2 `
+                    -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($hit -and (Test-DirWritable $hit.DirectoryName)) { return $hit.DirectoryName }
+        }
     }
     return $null
 }
@@ -217,27 +298,36 @@ function Find-ProjectFolder {
 function Install-Gpp {
     # Route A: winget WinLibs (portable, ships g++ and gdb)
     if (Get-Command winget -ErrorAction SilentlyContinue) {
-        winget install --id $WinLibsId -e --silent `
-            --accept-source-agreements --accept-package-agreements
+        try {
+            winget install --id $WinLibsId -e --silent `
+                --accept-source-agreements --accept-package-agreements
+        } catch { Write-Warn "winget WinLibs failed: $($_.Exception.Message)" }
         $g = Get-Gpp
         if ($g) { return $g }
     }
 
     # Route B: MSYS2 + pacman gcc/gdb
-    if (-not (Test-Path "C:\msys64\usr\bin\bash.exe")) {
+    if (-not (Test-Path -LiteralPath "C:\msys64\usr\bin\bash.exe")) {
         if (Get-Command winget -ErrorAction SilentlyContinue) {
-            winget install --id $Msys2Id -e --silent `
-                --accept-source-agreements --accept-package-agreements
+            try {
+                winget install --id $Msys2Id -e --silent `
+                    --accept-source-agreements --accept-package-agreements
+            } catch { Write-Warn "winget MSYS2 failed: $($_.Exception.Message)" }
         }
-        if (-not (Test-Path "C:\msys64\usr\bin\bash.exe")) {
+        if (-not (Test-Path -LiteralPath "C:\msys64\usr\bin\bash.exe")) {
             $sfx = Join-Path $TempDir "msys2-base.sfx.exe"
             try {
-                Invoke-WebRequest -Uri $Msys2Sfx -OutFile $sfx -UseBasicParsing
+                Write-Warn "downloading MSYS2 (~90 MB)..."
+                Invoke-WebRequest -Uri $Msys2Sfx -OutFile $sfx -UseBasicParsing -ErrorAction Stop
                 Start-Process -FilePath $sfx -ArgumentList "-y", "-oC:\" -Wait
-            } catch { Write-Warn "MSYS2 download failed: $($_.Exception.Message)" }
+            } catch {
+                Write-Warn "MSYS2 download failed: $($_.Exception.Message)"
+            } finally {
+                Invoke-SafeRemove $sfx
+            }
         }
     }
-    if (Test-Path "C:\msys64\usr\bin\bash.exe") {
+    if (Test-Path -LiteralPath "C:\msys64\usr\bin\bash.exe") {
         # a fresh MSYS2 fails the first sync without an initialised keyring
         & "C:\msys64\usr\bin\bash.exe" -lc "pacman-key --init 2>/dev/null; pacman-key --populate msys2 2>/dev/null; true"
         & "C:\msys64\usr\bin\bash.exe" -lc "pacman -Sy --noconfirm"
@@ -250,17 +340,24 @@ function Install-Gpp {
 
 function Install-VsCode {
     if (Get-Command winget -ErrorAction SilentlyContinue) {
-        winget install --id $VsCodeId -e --silent `
-            --accept-source-agreements --accept-package-agreements
-        Start-Sleep -Seconds 5
+        try {
+            winget install --id $VsCodeId -e --silent `
+                --accept-source-agreements --accept-package-agreements
+            Start-Sleep -Seconds 3
+        } catch { Write-Warn "winget VS Code failed: $($_.Exception.Message)" }
         $v = Get-VsCode
         if ($v) { return $v }
     }
     $exe = Join-Path $TempDir "VSCodeUserSetup.exe"
     try {
-        Invoke-WebRequest -Uri $VsCodeUrl -OutFile $exe -UseBasicParsing
+        Write-Warn "downloading VS Code (~100 MB)..."
+        Invoke-WebRequest -Uri $VsCodeUrl -OutFile $exe -UseBasicParsing -ErrorAction Stop
         Start-Process -FilePath $exe -ArgumentList "/VERYSILENT", "/MERGETASKS=!runcode" -Wait
-    } catch { Write-Warn "VS Code download failed: $($_.Exception.Message)" }
+    } catch {
+        Write-Warn "VS Code download failed: $($_.Exception.Message)"
+    } finally {
+        Invoke-SafeRemove $exe
+    }
     return Get-VsCode
 }
 
@@ -268,7 +365,9 @@ function Install-VsCode {
 function Get-VsCodeVersion ($codePath) {
     if (-not $codePath) { return $null }
     try {
-        $out = & $codePath --version 2>$null | Select-Object -First 1
+        $out = & $codePath --version 2>$null |
+               Where-Object { $_ -match '^\d+\.\d+' } |
+               Select-Object -First 1
         if ($out) { return ($out -replace "[^0-9\.].*$", "").Trim() }
     } catch { }
     return $null
@@ -278,9 +377,10 @@ function Get-VsCodeVersion ($codePath) {
 function Get-LatestVsCode {
     $api = "https://update.code.visualstudio.com/api/update/win32-$Arch-user/stable/latest"
     try {
-        $j = Invoke-RestMethod -Uri $api -UseBasicParsing -ErrorAction Stop
+        $j = Invoke-RestMethod -Uri $api -UseBasicParsing -TimeoutSec 15 -ErrorAction Stop
         $ver = $j.productVersion
         if (-not $ver) { $ver = $j.name }
+        if (-not $ver -or -not $j.url) { return $null }
         return [pscustomobject]@{ Version = $ver; Url = $j.url; Sha256 = $j.sha256hash }
     } catch { return $null }
 }
@@ -289,7 +389,7 @@ function Get-LatestVsCode {
 function Test-Sha256 ($path, $expected) {
     if (-not $expected) { Write-Warn "no published checksum - skipping integrity check"; return $true }
     try {
-        $actual = (Get-FileHash -Path $path -Algorithm SHA256).Hash
+        $actual = (Get-FileHash -Path $path -Algorithm SHA256 -ErrorAction Stop).Hash
         if ($actual -eq $expected.ToUpper()) { Write-Ok "checksum verified"; return $true }
         Write-Warn "checksum MISMATCH (expected $expected, got $actual)"
         return $false
@@ -314,15 +414,18 @@ function Update-VsCode ($codePath) {
 
     Write-Warn "VS Code is outdated ($cur -> $($latest.Version)) - updating"
     if (Get-Command winget -ErrorAction SilentlyContinue) {
-        winget upgrade --id $VsCodeId -e --silent `
-            --accept-source-agreements --accept-package-agreements
-        $now = Get-VsCodeVersion (Get-VsCode)
-        if ($now -and $now -eq $latest.Version) { Write-Ok "updated via winget to $now"; return $true }
+        try {
+            winget upgrade --id $VsCodeId -e --silent `
+                --accept-source-agreements --accept-package-agreements
+            $now = Get-VsCodeVersion (Get-VsCode)
+            if ($now -and $now -eq $latest.Version) { Write-Ok "updated via winget to $now"; return $true }
+        } catch { }
     }
     # winget cannot upgrade a manually-installed copy - run the installer directly
     $exe = Join-Path $TempDir "VSCodeUpdate.exe"
     try {
-        Invoke-WebRequest -Uri $latest.Url -OutFile $exe -UseBasicParsing
+        Write-Warn "downloading VS Code update (~100 MB)..."
+        Invoke-WebRequest -Uri $latest.Url -OutFile $exe -UseBasicParsing -ErrorAction Stop
         if (-not (Test-Sha256 $exe $latest.Sha256)) {
             Write-Warn "refusing to run an unverified installer"
             return $false
@@ -334,65 +437,83 @@ function Update-VsCode ($codePath) {
     } catch {
         Write-Warn "VS Code update failed: $($_.Exception.Message)"
         return $false
+    } finally {
+        Invoke-SafeRemove $exe
     }
 }
 
 function Write-VsCodeConfigs ($Folder, $gpp, $gdb) {
     $dir = Join-Path $Folder ".vscode"
-    if (Test-Path $dir) {
+    if (Test-Path -LiteralPath $dir) {
         $bak = Join-Path $Folder (".vscode-backup-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
-        Copy-Item -Path $dir -Destination $bak -Recurse -Force -ErrorAction SilentlyContinue
+        Copy-Item -LiteralPath $dir -Destination $bak -Recurse -Force -ErrorAction SilentlyContinue
         # keep only the 3 newest backups so re-runs do not pile up
-        $old = Get-ChildItem -Path $Folder -Directory -Force -Filter ".vscode-backup-*" `
+        $old = Get-ChildItem -LiteralPath $Folder -Directory -Force -Filter ".vscode-backup-*" `
                 -ErrorAction SilentlyContinue |
                 Sort-Object Name -Descending | Select-Object -Skip 3
-        foreach ($o in $old) { Remove-Item -Path $o.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+        foreach ($o in $old) { Invoke-SafeRemove $o.FullName }
     }
-    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    New-Item -ItemType Directory -Force -Path $dir -ErrorAction Stop | Out-Null
 
-    # plain variables first: `if` inline inside a hashtable is PS7-only
+    # plain variables first: inline `if` inside a hashtable is PS7-only
     $compiler = "g++"
-    if ($gpp) { $compiler = $gpp }
+    $binDir   = ""
+    $incDir   = ""
+    if ($gpp) {
+        $compiler = $gpp
+        $binDir   = Split-Path -Path $gpp -Parent
+        if ($binDir) {
+            $rootDir = Split-Path -Path $binDir -Parent
+            if ($rootDir) { $incDir = Join-Path $rootDir "include" }
+        }
+    }
     $debugger = "gdb.exe"
     if ($gdb) { $debugger = $gdb }
-    $incDir = ""
-    if ($gpp) { $incDir = Join-Path (Split-Path (Split-Path $gpp)) "include" }
-
-    # VS Code runs the build "command" through cmd.exe. If the compiler path
-    # contains a space (e.g. C:\Users\Ahsanul Haque\...\g++.exe) it must be
-    # wrapped in quotes, otherwise the build task dies with
-    # "The term 'C:\Users\Ahsanul' is not recognized".
-    $compilerCmd = $compiler
-    if ($compiler -match "\s") { $compilerCmd = "`"$compiler`"" }
 
     $exePath = '${fileDirname}\${fileBasenameNoExtension}.exe'
 
-    # space-safe launcher: Code Runner shells out through cmd, so quoting
-    # inside executorMap is fragile. A .cmd wrapper sidesteps that entirely.
-    # chcp 65001 makes non-ASCII folder names (e.g. Bangla) survive cmd.exe.
+    # space- & Unicode-safe launcher:
+    # - UTF-8 without BOM so @echo off never breaks AND non-ASCII usernames survive
+    # - prepends $binDir to PATH so MinGW runtime DLLs always load before reboot
+    # - cd /d "%~dp1" so relative freopen("input.txt", ...) always works
     $runner = Join-Path $dir "run_cpp.cmd"
+    $compilerBat = $compiler.Replace("%", "%%")
     $lines = @(
         "@echo off"
         "chcp 65001 >nul 2>&1"
         "setlocal"
-        "`"$compiler`" -std=c++17 `"%~1`" -o `"%~dpn1.exe`""
+    )
+    if ($binDir) {
+        $binBat = $binDir.Replace("%", "%%")
+        $lines += "set `"PATH=$binBat;%PATH%`""
+    }
+    $lines += @(
+        "`"$compilerBat`" -std=c++17 `"%~1`" -o `"%~dpn1.exe`""
         "if errorlevel 1 exit /b 1"
+        "cd /d `"%~dp1`""
         "`"%~dpn1.exe`""
     )
-    Set-Content -Path $runner -Value $lines -Encoding ASCII
+    Write-Utf8NoBom $runner (($lines -join "`r`n") + "`r`n")
 
+    # type=process invokes g++.exe directly without cmd/PowerShell quoting bugs
+    $buildTask = [ordered]@{
+        label          = "build"
+        type           = "process"
+        command        = $compiler
+        args           = @("-g", "-std=c++17", '${file}', "-o", $exePath)
+        group          = [ordered]@{ kind = "build"; isDefault = $true }
+        problemMatcher = @('$gcc')
+    }
+    if ($binDir) {
+        $buildTask.options = [ordered]@{
+            env = [ordered]@{
+                PATH = "$binDir;`${env:PATH}"
+            }
+        }
+    }
     $tasks = [ordered]@{
         version = "2.0.0"
-        tasks   = @(
-            [ordered]@{
-                label          = "build"
-                type           = "shell"
-                command        = $compilerCmd
-                args           = @("-g", "-std=c++17", '${file}', "-o", $exePath)
-                group          = [ordered]@{ kind = "build"; isDefault = $true }
-                problemMatcher = @('$gcc')
-            }
-        )
+        tasks   = @($buildTask)
     }
 
     $launch = [ordered]@{
@@ -422,12 +543,15 @@ function Write-VsCodeConfigs ($Folder, $gpp, $gdb) {
         )
     }
 
+    # Command Prompt avoids PowerShell's `Unexpected token` error when Code Runner
+    # runs `"<runner>" "<fullFileName>"` with spaces in paths.
     $settings = [ordered]@{
-        "code-runner.runInTerminal"       = $true
-        "code-runner.saveFileBeforeRun"   = $true
-        "code-runner.clearPreviousOutput" = $true
-        "code-runner.preserveFocus"       = $false
-        "code-runner.executorMap"         = [ordered]@{
+        "terminal.integrated.defaultProfile.windows" = "Command Prompt"
+        "code-runner.runInTerminal"                  = $true
+        "code-runner.saveFileBeforeRun"              = $true
+        "code-runner.clearPreviousOutput"            = $true
+        "code-runner.preserveFocus"                  = $false
+        "code-runner.executorMap"                    = [ordered]@{
             cpp = "`"$runner`" `"`$fullFileName`""
         }
     }
@@ -435,27 +559,27 @@ function Write-VsCodeConfigs ($Folder, $gpp, $gdb) {
     $cppProps = [ordered]@{
         configurations = @(
             [ordered]@{
-                name                     = "Win32"
-                includePath              = @('${workspaceFolder}/**')
-                defines                  = @()
-                compilerPath             = $compiler
-                cStandard                = "c17"
-                cppStandard              = "c++17"
-                intelliSenseMode         = "windows-gcc-x64"
+                name             = "Win32"
+                includePath      = @('${workspaceFolder}/**')
+                defines          = @()
+                compilerPath     = $compiler
+                cStandard        = "c17"
+                cppStandard      = "c++17"
+                intelliSenseMode = "windows-gcc-x64"
             }
         )
         version = 4
     }
 
     # IntelliSense needs the toolchain's own include dir on some WinLibs builds
-    if ($incDir -and (Test-Path $incDir)) {
+    if ($incDir -and (Test-Path -LiteralPath $incDir)) {
         $cppProps.configurations[0].includePath += $incDir
     }
 
-    $tasks    | ConvertTo-Json -Depth 10 | Set-Content (Join-Path $dir "tasks.json")    -Encoding UTF8
-    $launch   | ConvertTo-Json -Depth 10 | Set-Content (Join-Path $dir "launch.json")   -Encoding UTF8
-    $settings | ConvertTo-Json -Depth 10 | Set-Content (Join-Path $dir "settings.json") -Encoding UTF8
-    $cppProps | ConvertTo-Json -Depth 10 | Set-Content (Join-Path $dir "c_cpp_properties.json") -Encoding UTF8
+    Write-Utf8NoBom (Join-Path $dir "tasks.json")            ($tasks    | ConvertTo-Json -Depth 10)
+    Write-Utf8NoBom (Join-Path $dir "launch.json")           ($launch   | ConvertTo-Json -Depth 10)
+    Write-Utf8NoBom (Join-Path $dir "settings.json")         ($settings | ConvertTo-Json -Depth 10)
+    Write-Utf8NoBom (Join-Path $dir "c_cpp_properties.json") ($cppProps | ConvertTo-Json -Depth 10)
     return $dir
 }
 
@@ -466,18 +590,39 @@ function Write-VsCodeConfigs ($Folder, $gpp, $gdb) {
 Write-Step "0/8  Locating your project folder"
 $here = Find-ProjectFolder
 if (-not $here) {
-    $here = (Get-Location).Path
-    Write-Warn "no folder with .cpp files found - using the current folder"
+    $fallback = (Get-Location).Path
+    if (Test-DirWritable $fallback) {
+        $here = $fallback
+        Write-Warn "no folder with .cpp files found - using current folder: $here"
+    } else {
+        $here = Join-Path $env:USERPROFILE "cp"
+        try { New-Item -ItemType Directory -Force -Path $here -ErrorAction Stop | Out-Null } catch { }
+        Write-Warn "no folder with .cpp files found and current folder is read-only"
+        Write-Warn "created/using: $here"
+    }
     Write-Warn "if your code is elsewhere, cd into it and re-run this script"
 } else {
     Write-Ok "project folder: $here"
 }
 
-# put the log next to the code, not in whatever folder the shell started in
-$newLog = Join-Path $here "cp-setup-log.txt"
-if ($LogFile -ne $newLog) {
-    $LogFile = $newLog
-    try { Add-Content -Path $LogFile -Value "`nproject folder: $here" -Encoding UTF8 } catch { $LogFile = $null }
+# Move log next to the code when $here is writable; preserve earlier entries.
+if (Test-DirWritable $here) {
+    $newLog = Join-Path $here "cp-setup-log.txt"
+    if ($LogFile -ne $newLog) {
+        try {
+            $oldLog = $LogFile
+            $prior = ""
+            if ($oldLog -and (Test-Path -LiteralPath $oldLog)) {
+                $prior = Get-Content -LiteralPath $oldLog -Raw -ErrorAction SilentlyContinue
+            }
+            if (-not $prior) { $prior = $LogHeader + "`r`n" }
+            Write-Utf8NoBom $newLog ($prior + "`r`nproject folder: $here`r`n")
+            if ($oldLog -and ($oldLog -ne $newLog)) { Invoke-SafeRemove $oldLog }
+            $LogFile = $newLog
+        } catch {
+            # keep existing fallback log file if move fails
+        }
+    }
 }
 
 if ($Arch -eq "arm64") {
@@ -504,17 +649,22 @@ else { Write-Warn "gdb not found - compiling/running still works, F5 debugging w
 
 Write-Step "4/8  Configuring PATH"
 if ($gpp) {
-    $bin = Split-Path $gpp
-    try {
-        $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-        if (-not $userPath) { $userPath = "" }
-        if ($userPath -notlike "*$bin*") {
-            [Environment]::SetEnvironmentVariable("Path", ($userPath.TrimEnd(";") + ";" + $bin), "User")
+    $bin = Split-Path -Path $gpp -Parent
+    if ($bin) {
+        try {
+            $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+            if (-not $userPath) { $userPath = "" }
+            if (-not (Test-PathHasDir $userPath $bin)) {
+                $updated = if ($userPath.Trim()) { $userPath.TrimEnd(";") + ";" + $bin } else { $bin }
+                [Environment]::SetEnvironmentVariable("Path", $updated, "User")
+            }
+            Write-Ok "User PATH includes $bin"
+        } catch { Write-Warn "could not update User PATH: $($_.Exception.Message)" }
+        if (-not (Test-PathHasDir $env:Path $bin)) {
+            $env:Path = if ($env:Path) { "$bin;$env:Path" } else { $bin }
         }
-        Write-Ok "User PATH includes $bin"
-    } catch { Write-Warn "could not update User PATH: $($_.Exception.Message)" }
-    if ($env:Path -notlike "*$bin*") { $env:Path = "$bin;$env:Path" }
-    Write-Ok "session PATH updated"
+        Write-Ok "session PATH updated"
+    }
 }
 
 Write-Step "5/8  Looking for VS Code"
@@ -534,46 +684,71 @@ if ($code) {
     $exts = @("ms-vscode.cpptools",
               "formulahendry.code-runner",
               "DivyanshuAgrawal.competitive-programming-helper")
+    $installed = @()
+    try {
+        $installed = @(& $code --list-extensions 2>$null | ForEach-Object { "$_".Trim().ToLower() })
+    } catch { }
     foreach ($ext in $exts) {
-        & $code --install-extension $ext --force | Out-Null
-        Write-Ok "extension: $ext"
+        if ($installed -contains $ext.ToLower()) {
+            Write-Ok "already installed: $ext"
+            continue
+        }
+        try {
+            & $code --install-extension $ext --force | Out-Null
+            if ($LASTEXITCODE -eq 0) { Write-Ok "installed: $ext" }
+            else { Write-Warn "failed to install: $ext (exit $LASTEXITCODE)" }
+        } catch {
+            Write-Warn "failed to install: $ext ($($_.Exception.Message))"
+        }
     }
 }
 
 Write-Step "8/8  Writing .vscode config in: $here"
-$cfg = Write-VsCodeConfigs -Folder $here -gpp $gpp -gdb $gdb
-Write-Ok "written: $cfg"
+$cfg = $null
+try {
+    $cfg = Write-VsCodeConfigs -Folder $here -gpp $gpp -gdb $gdb
+    Write-Ok "written: $cfg"
+} catch {
+    Write-Warn "could not write .vscode config: $($_.Exception.Message)"
+}
 
 Write-Step "Smoke test"
+$smokeOk = $false
 $probe = Join-Path $TempDir ("cp_smoke_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
-New-Item -ItemType Directory -Force -Path $probe | Out-Null
-$hello = Join-Path $probe "hello.cpp"
-@'
-#include <iostream>
-int main() {
-    std::cout << "hello world\n";
-    return 0;
-}
-'@ | Set-Content $hello -Encoding UTF8
+try {
+    New-Item -ItemType Directory -Force -Path $probe -ErrorAction Stop | Out-Null
+    $hello = Join-Path $probe "hello.cpp"
+    $helloExe = Join-Path $probe "hello.exe"
+    Write-Utf8NoBom $hello "#include <iostream>`r`nint main() { std::cout << `"hello world\n`"; return 0; }`r`n"
 
-if ($gpp) {
-    & $gpp $hello -o (Join-Path $probe "hello.exe")
-    if (Test-Path (Join-Path $probe "hello.exe")) {
-        & (Join-Path $probe "hello.exe")
-        Write-Ok "compile + run works"
+    if ($gpp) {
+        & $gpp -std=c++17 $hello -o $helloExe
+        if ((Test-Path -LiteralPath $helloExe) -and $LASTEXITCODE -eq 0) {
+            $out = & $helloExe 2>&1
+            if ($LASTEXITCODE -eq 0 -and ("$out" -match "hello world")) {
+                Write-Host " $out"
+                Write-Ok "compile + run works"
+                $smokeOk = $true
+            } else {
+                Write-Warn "compiled, but running hello.exe failed (exit $LASTEXITCODE): $out"
+            }
+        } else {
+            Write-Warn "compile failed - read the g++ output above"
+        }
     } else {
-        Write-Warn "compile failed - read the g++ output above"
+        Write-Warn "skipped: no compiler"
     }
-} else {
-    Write-Warn "skipped: no compiler"
+} catch {
+    Write-Warn "smoke test error: $($_.Exception.Message)"
+} finally {
+    Invoke-SafeRemove $probe
 }
-Remove-Item -Recurse -Force $probe -ErrorAction SilentlyContinue
 
 # ---------------------------------------------------------------- summary
 Write-Host "`n---------------- SUMMARY ----------------" -ForegroundColor Cyan
 Write-Log "`n---------------- SUMMARY ----------------"
 
-$smokeOk = (Test-Path $cfg)
+$cfgOk = [bool]($cfg -and (Test-Path -LiteralPath $cfg))
 $gppVer = "missing"
 if ($gpp) { try { $gppVer = (& $gpp --version 2>$null | Select-Object -First 1) } catch { $gppVer = "error" } }
 $gdbVer = "missing"
@@ -586,9 +761,10 @@ $rows = @(
     @("g++",            $gppVer),
     @("gdb",            $gdbVer),
     @("VS Code",        "$codeVer  ($Arch)"),
-    @(".vscode config", $(if ($smokeOk) { "written" } else { "FAILED" })),
+    @(".vscode config", $(if ($cfgOk) { "written" } else { "FAILED" })),
+    @("smoke test",     $(if ($smokeOk) { "passed" } else { "FAILED / skipped" })),
     @("PATH",           $(if ($gpp) { "set" } else { "not set" })),
-    @("log file",       $LogFile)
+    @("log file",       $(if ($LogFile) { $LogFile } else { "disabled" }))
 )
 foreach ($r in $rows) {
     $line = "  {0,-16} : {1}" -f $r[0], $r[1]
@@ -605,3 +781,7 @@ if ($LogFile) {
     Write-Host "  $LogFile" -ForegroundColor Yellow
 }
 Write-Log "`nDone. Reopen VS Code completely."
+
+} finally {
+    $ProgressPreference = $SavedProgress
+}
